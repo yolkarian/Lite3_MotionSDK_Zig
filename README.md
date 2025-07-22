@@ -4,6 +4,9 @@
 
 <img src="./img/testFlowEN.png"/>
 
+WIP: Zig SDK for Jueying Lite3 + Python SDK for Jueying Lite3
+(This current implementation uses wrapped SDK in branch main)
+
 
 ## Contents
 [1 SDK Change Log](#1-sdk-change-log)   

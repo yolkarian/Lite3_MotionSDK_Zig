@@ -14,53 +14,6 @@ pub fn build(b: *std.Build) void {
     // Set build mode (default to ReleaseFast, equivalent to CMake's Release)
     const optimize = b.standardOptimizeOption(.{});
 
-    // Shared library: Lite_motion
-    const lib = b.addSharedLibrary(.{
-        .name = "Lite_motion",
-        .target = target,
-        .optimize = optimize,
-    });
-
-    // Add source files for the shared library
-    lib.addCSourceFiles(.{
-        .files = &.{
-            "src/wrapped/udpsocket.cpp",
-            "src/wrapped/udpserver.cpp",
-            "src/wrapped/dr_timer.cpp",
-            "src/wrapped/receiver.cpp",
-            "src/wrapped/sender.cpp",
-            "src/wrapped/command.cpp",
-        },
-        .flags = &.{
-            "-std=c++11", // Set C++11 standard
-            "-w", // Suppress warnings
-        },
-    });
-
-    // Add include directories
-    lib.addIncludePath(b.path("include/wrapped"));
-    lib.addIncludePath(b.path("include/common"));
-    lib.addIncludePath(b.path("include"));
-    lib.addIncludePath(b.path("lib/eigen3"));
-
-    // Add library search path
-    lib.addLibraryPath(b.path("lib"));
-
-    // Link against standard C++ library
-    lib.linkLibC();
-    lib.linkSystemLibrary("stdc++");
-    lib.linkSystemLibrary2("deeprobotics_legged_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
-
-    // Link platform-specific SDK library
-    // if (std.mem.eql(u8, build_platform, "aarch64")) {
-    //     lib.linkSystemLibrary2("deeprobotics_legged_sdk_aarch64", .{ .needed = true, .preferred_link_mode = .dynamic });
-    // } else {
-    //     lib.linkSystemLibrary2("deeprobotics_legged_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
-    // }
-
-    // Install the shared library
-    b.installArtifact(lib);
-
     // Static demo library: Lite_motion_demo_lib
     const demo_lib = b.addStaticLibrary(.{
         .name = "Lite_motion_demo_lib",
@@ -85,8 +38,8 @@ pub fn build(b: *std.Build) void {
     demo_lib.addIncludePath(b.path("lib/eigen3"));
 
     // Link against standard C++ library
-    demo_lib.linkSystemLibrary("stdc++");
     demo_lib.linkLibC();
+    demo_lib.linkLibCpp();
 
     // Install the demo library
     b.installArtifact(demo_lib);
@@ -113,12 +66,17 @@ pub fn build(b: *std.Build) void {
     exe.addIncludePath(b.path("include/wrapped"));
 
     // Link against the shared library and demo library
-    exe.linkLibrary(lib);
     exe.linkLibrary(demo_lib);
+    exe.addLibraryPath(b.path("lib"));
+    // Link platform-specific SDK library
+    if (std.mem.eql(u8, build_platform, "aarch64")) {
+        exe.linkSystemLibrary2("deeprobotics_legged_wrapped_sdk_aarch64", .{ .needed = true, .preferred_link_mode = .dynamic });
+    } else {
+        exe.linkSystemLibrary2("deeprobotics_legged_wrapped_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
+    }
 
-    // Link against standard C++ library (since it links with C++ libraries)
+    // Link against standard C library (since it links with C libraries)
     exe.linkLibC();
-    exe.linkLibCpp();
 
     // Install the executable
     b.installArtifact(exe);
