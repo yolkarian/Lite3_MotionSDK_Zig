@@ -70,8 +70,10 @@ pub fn build(b: *std.Build) void {
     exe.addLibraryPath(b.path("lib"));
     // Link platform-specific SDK library
     if (std.mem.eql(u8, build_platform, "aarch64")) {
+        exe.linkSystemLibrary2("deeprobotics_legged_sdk_aarch64", .{ .needed = true, .preferred_link_mode = .dynamic });
         exe.linkSystemLibrary2("deeprobotics_legged_wrapped_sdk_aarch64", .{ .needed = true, .preferred_link_mode = .dynamic });
     } else {
+        exe.linkSystemLibrary2("deeprobotics_legged_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
         exe.linkSystemLibrary2("deeprobotics_legged_wrapped_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
     }
 
@@ -89,6 +91,47 @@ pub fn build(b: *std.Build) void {
     }
 
     // Register the run command as "run"
+    // TODO: Setup the LD_LIBRARY_PATH/RPATH during the running stage
     const run_step = b.step("run", "Run the demo executable");
     run_step.dependOn(&run_cmd.step);
+
+    // Translated SDK
+    const translate_sdk_headers = b.addTranslateC(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("include/wrapped.h"),
+        .link_libc = true,
+    });
+    translate_sdk_headers.addIncludePath(b.path("include/wrapped/"));
+
+    const sdk_module = translate_sdk_headers.addModule("Lite3_MotionSDK");
+    sdk_module.addLibraryPath(b.path("lib"));
+    if (std.mem.eql(u8, build_platform, "aarch64")) {
+        sdk_module.linkSystemLibrary("deeprobotics_legged_wrapped_sdk_aarch64", .{ .needed = true, .preferred_link_mode = .dynamic });
+        sdk_module.linkSystemLibrary("deeprobotics_legged_sdk_aarch64", .{ .needed = true, .preferred_link_mode = .dynamic });
+    } else {
+        sdk_module.linkSystemLibrary("deeprobotics_legged_wrapped_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
+        sdk_module.linkSystemLibrary("deeprobotics_legged_sdk_x86_64", .{ .needed = true, .preferred_link_mode = .dynamic });
+    }
+
+    const translate_demo_lib = b.addTranslateC(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("include/motionexample.h"),
+        .link_libc = false,
+    });
+    translate_demo_lib.addIncludePath(b.path("include/wrapped/"));
+
+    const demo_lib_module = translate_demo_lib.createModule();
+    demo_lib_module.linkLibrary(demo_lib);
+
+    const exe_zig = b.addExecutable(.{
+        .name = "Lite_motion_demo_zig",
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    exe_zig.root_module.addImport("lite3_motion", sdk_module);
+    exe_zig.root_module.addImport("motionexample", demo_lib_module);
+    b.installArtifact(exe_zig);
 }
