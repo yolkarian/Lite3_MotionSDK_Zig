@@ -131,7 +131,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    exe_zig.root_module.addImport("lite3_motion", sdk_module);
+    exe_zig.root_module.addImport("motion_sdk", sdk_module);
     exe_zig.root_module.addImport("motionexample", demo_lib_module);
     b.installArtifact(exe_zig);
 }
