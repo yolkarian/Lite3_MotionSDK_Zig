@@ -1,411 +1,556 @@
-# 绝影Lite3运动控制SDK
+# 绝影 Lite3 运动控制 SDK（Zig 0.16）
 
 [English](./README.md)
 
 <img src="./img/testFlow.png"/>
 
+本仓库是 DeepRobotics 绝影 Lite3 MotionSDK C 包装接口的 Zig 0.16 适配版本。
+当前会构建：
+
+- C 示例程序：`Lite_motion_demo`，入口为 `main.c`；
+- Zig 示例程序：`Lite_motion_demo_zig`，入口为 `main.zig`；
+- 示例动作静态库：`libLite_motion_demo_lib.a`，来源于 `src/motionexample.cpp`；
+- 可被本包或其他 Zig build 包直接导入的 Zig 模块。
+
+> **安全提醒：** 关节级控制可能导致机器人突然运动。调试时请把机器人悬挂在调试架上，人员距离至少 5 米；先确认通信正常和指令数值安全，并确保可以随时急停或在运动主机上停止 `jy_exe`。
+
 ## 目录
-[1 SDK更新记录](#1-sdk更新记录)   
-[2 SDK简介](#2-sdk简介)   
-[3 SDK下载及解压](#3-sdk下载及解压)   
-[4 确定运动主机地址用户名和密码](#4-确定运动主机地址用户名和密码)   
-[5 配置数据上报地址和型号参数](#5-配置数据上报地址和型号参数)  
-[6 配置sdk数据下发地址](#6-配置sdk数据下发地址)  
-[7 编译开发](#7-编译开发)  
-[7.1 检查通讯](#71-检查通讯)  
-[7.2 通讯问题排查](#72-通讯问题排查)  
-[7.3 编译开发](#73-编译开发)  
-[8 示例代码](#8-示例代码)  
-[其他注意事项](#其他注意事项)  
 
-&nbsp;
-## 1 SDK更新记录
+1. [当前状态](#1-当前状态)
+2. [MotionSDK 控制模型](#2-motionsdk-控制模型)
+3. [仓库结构](#3-仓库结构)
+4. [环境要求](#4-环境要求)
+5. [机器人网络配置](#5-机器人网络配置)
+6. [使用 Zig 0.16 构建](#6-使用-zig-016-构建)
+7. [作为另一个 Zig 包的依赖](#7-作为另一个-zig-包的依赖)
+8. [运行](#8-运行)
+9. [通信检查与问题排查](#9-通信检查与问题排查)
+10. [API 速查](#10-api-速查)
+11. [示例流程](#11-示例流程)
+12. [其他注意事项](#12-其他注意事项)
 
-### V1.0（2023-03-31） 
-**[新增]** 首次发布。 
-### V1.1（2023-05-16）
-**[新增]** ***received.h***中添加`RegisterCallBack`回调函数：目前仅支持在机器人数据每次更新时调用回调函数，对应的函数参数值，即`std::function<void(int)> CallBack_`中的`int`值为`0x0906`。  
-**[修改]** ***main.cpp***中打印的数据，由原先的关节力矩，改为陀螺仪角加速度。
+## 1 当前状态
 
-&nbsp;
-## 2 SDK简介
-**MotionSDK** 提供了低速端（即**关节端**）的5个控制参数接口： $pos_{goal}$， $vel_{goal}$， $kp$， $kd$， $t_{ff}$。
+- 构建系统：Zig build system，已使用 Zig `0.16.0` 验证。
+- 支持构建目标：`x86_64-linux-gnu` 和 `aarch64-linux-gnu`。
+- 仓库内置 SDK 动态库：
+  - `lib/libdeeprobotics_legged_sdk_x86_64.so`
+  - `lib/libdeeprobotics_legged_wrapped_sdk_x86_64.so`
+  - `lib/libdeeprobotics_legged_sdk_aarch64.so`
+  - `lib/libdeeprobotics_legged_wrapped_sdk_aarch64.so`
+- 本分支不再使用旧的 CMake / `main.cpp` 工作流，请使用 `zig build`。
 
-当SDK有指令下发时，底层控制器会优先执行SDK的控制指令，将指令分发给机器狗的12个关节。底层关节根据5个控制参数可计算出最终关节目标力为：
-$$T=kp*(pos_{goal} - pos_{real})+kd*(vel_{goal} - vel_{real})+t_{ff}$$
+导出的 Zig 模块：
 
-驱动器端会将最终的关节目标力转化成期望电流，并以20kHz的频率进行闭环控制。
+| 模块 | 用途 |
+| :-- | :-- |
+| `lite3_motion_sdk` | 推荐用于纯 Zig 开发的模块。它把 SDK wrapper 和示例动作头文件一起 translate-c，因此 `RobotCmd` / `RobotData` 是同一套类型。 |
+| `motion_sdk` | 只包含 raw wrapped SDK C API。如果不需要示例动作函数，建议使用它。 |
+| `motionexample` | raw 示例动作 C API。为兼容旧示例保留；和 `motion_sdk` 一起使用时，重复翻译的 C 类型可能需要指针转换。 |
+| `Lite3_MotionSDK` | raw SDK 模块的旧名称别名。 |
 
-当SDK没有指令下发时，经过1s的超时判断后，底层控制器会拿回控制权，进入阻尼保护模式一段时间后，清空关节指令。
+从原始 README 保留的上游 SDK 更新记录：
 
-**控制流程可以参考下图：**
+- `V1.0`（2023-03-31）：首次发布。
+- `V1.1`（2023-05-16）：`received.h` 中添加 `RegisterCallBack`；示例打印数据由关节力矩改为 IMU 角加速度。
+- `V1.2`（2024-01-25）：添加 `OnMessageUpdate(uint32_t code)` / `is_message_updated_`；建议仅在收到机器人状态更新指令 `0x0906` 后下发控制指令。
+
+## 2 MotionSDK 控制模型
+
+**MotionSDK** 提供关节级 5 个控制参数：
+
+```text
+pos_goal, vel_goal, kp, kd, torque_ff
+```
+
+当 SDK 有指令下发时，底层控制器会优先执行 SDK 控制指令，并将指令分发给 12 个关节。关节目标力计算式为：
+
+```text
+T = kp * (pos_goal - pos_real) + kd * (vel_goal - vel_real) + torque_ff
+```
+
+驱动器端会将最终关节目标力转化成期望电流，并以 20 kHz 频率进行闭环控制。
+
+当底层控制器超过约 1 秒没有收到 SDK 指令时，会拿回控制权，进入阻尼保护模式，并在一段时间后清空关节指令。
 
 <img src="./img/MotionControlFlow.png"/>
 
-**控制参数使用举例：**
+控制参数示例：
 
-当做纯位控即位置控制时，电机的输出轴将会稳定在一个固定的位置。例如，如果我们希望电机输出端固定在3.14弧度的位置，下发数据格式示例：
-$$pos_{goal}=3.14, vel_{goal}=0, kp=30, kd=0, t_{ff} = 0$$
-当做速度控制时，下发数据格式示例：
-$$pos_{goal}=0, vel_{goal}=5, kp=0, kd=1, t_{ff} = 0$$
-当做阻尼控制时，下发数据格式示例：
-$$pos_{goal}=0, vel_{goal}=0, kp=0, kd=1, t_{ff} = 0$$
-当做力矩控制时，下发数据格式示例：
-$$pos_{goal}=0, vel_{goal}=0, kp=0, kd=0, t_{ff} = 3$$
-当做零力矩控制时，下发数据格式示例：
-$$pos_{goal}=0, vel_{goal}=0, kp=0, kd=0, t_{ff} = 0$$
-当做混合控制时，下发数据格式示例：
-$$pos_{goal}=3.14, vel_{goal}=0, kp=30, kd=1, t_{ff} = 1$$
+| 模式 | 示例 |
+| :-- | :-- |
+| 位置控制 | `pos_goal = 3.14, vel_goal = 0, kp = 30, kd = 0, torque_ff = 0` |
+| 速度控制 | `pos_goal = 0, vel_goal = 5, kp = 0, kd = 1, torque_ff = 0` |
+| 阻尼控制 | `pos_goal = 0, vel_goal = 0, kp = 0, kd = 1, torque_ff = 0` |
+| 力矩控制 | `pos_goal = 0, vel_goal = 0, kp = 0, kd = 0, torque_ff = 3` |
+| 零力矩控制 | `pos_goal = 0, vel_goal = 0, kp = 0, kd = 0, torque_ff = 0` |
+| 混合控制 | `pos_goal = 3.14, vel_goal = 0, kp = 30, kd = 1, torque_ff = 1` |
 
-&nbsp;
-## 3 SDK下载及解压
+## 3 仓库结构
 
-- 下载 **Lite3_MotionSDK**，并解压。
-
-
-&nbsp;
-## 4 确定运动主机地址、用户名和密码
-
-### 4.1 确定运动主机地址
-
-- 如果通过WiFi连接，请查看开发主机分配到的IP：
-
-	- 如果网段为1，则运动主机地址为**192.168.1.120**。
-
-	- 如果网段为2，则运动主机地址为**192.168.2.1**。
-
-- 如果通过背部网口连接，则运动主机地址为**192.168.1.120**。
-
-### 4.2 确定用户名和密码
-
-绝影Lite3的运动主机有三组可能的用户名和密码：
-
-|用户名|密码|  
-| :------- | :-------- |
-|`ysc`|`'`（英文单引号）|
-|`user`|`123456`|
-|`firefly`|`firefly`|
-
-请分别使用上述三组用户名尝试ssh连接到运动主机，以确定与其匹配的用户名和密码。
-
-&nbsp;
-## 5 配置数据上报地址和型号参数
-
-开发者可通过ssh远程连接到运动主机，以配置运动主机上报关节等运动数据的目标地址。
-
-- 首先开发者可通过机器人WiFi或背部网口将开发主机连入机器人局域网，然后在终端中使用上一步确定的运动主机用户名和运动主机地址ssh登录到运动主机：
-	```Bash
-	ssh XXXXXX@192.168.X.XXX      # ssh <username>@<motion_host_IP>
-	```
-
-- ssh登录运动主机后，在终端中输入以下命令以打开网络配置文件：
-	```Bash
-	cd ~/jy_exe/conf
-	vim network.toml
-	```
-- 配置文件 ***network.toml*** 内容如下：
-	```toml
-	ip = '192.168.1.102'        # Motion host will send data to this IP address
-	target_port = 43897
-	local_port = 43893
-	```
-- 修改配置文件第一行中的IP地址，使得 **MotionSDK** 能够接收到机器狗数据（运动主机地址参考第4节）:
-	- 如果 **MotionSDK** 在机器人运动主机内运行，IP设置为连接到的运动主机IP：`192.168.1.120`或`192.168.2.1`；  
-	- 如果 **MotionSDK** 在开发者自己的开发主机中运行，设置为开发主机的静态IP：`192.168.1.XXX`或`192.168.2.xxx`。
-	
-- 网络配置完成后，进行型号配置，首先需要检查运动程序版本，打开一个新的终端，输入以下命令(密码请参照第4节)：
-	```Bash
-	cd ~/jy_exe/scripts
-	./stop.sh
-	./run.sh
-	```
-	<img src="./img/imgCheckVersion.png"/>
-
-	- 随后终端中会出现版本信息（如上图所示），若用户名为`user`（用户名请参照第4节）且**Deeprcs Version**早于**1.4.24(97)**，或者用户名为`firefly`且**Deeprcs Version**早于**1.4.21(94)**，则需要检查配置文件***name.toml***:  
-		- 打开一个新的终端，输入以下命令：
-		```Bash
-		cd ~/jy_exe/conf
-		vim name.toml
-		```
-		- 配置文件***name.toml***内容如下：
-		```Bash
-		name = standard_1
-		```
-		- 将name值配置为standard_2。
-
-	- 若终端中出现的信息如下图所示，则无需更改配置文件***name.toml***，关闭当前终端。如需打印日志信息，可打开一个新的终端，输入以下命令（密码参照第4节）：  
-		<img src="./img/newCheckVersion.png"/>
-		```Bash
-		cd ~/jy_exe/scripts
-		./show_log.sh
-		```
-
-- 重启运动程序使配置生效：
-	```bash
-	cd ~/jy_exe/scripts
-	sudo ./stop.sh
-	sudo ./restart.sh
-	```
-
-&nbsp;
-## 6 配置sdk数据下发地址
-***main.cpp***中第39行代码创建了一个sdk向机器狗运动主机下发控制指令的发送线程：
-```c++
-Sender* send_cmd = new Sender("192.168.1.120",43893); ///< Create send thread
+```text
+build.zig                         Zig 0.16 构建脚本
+build.zig.zon                     Zig 包清单
+main.c                            C 示例
+main.zig                          Zig 示例
+include/lite3_motion_sdk.h        推荐 Zig 模块使用的组合头文件
+include/wrapped.h                 Zig translate-c 使用的 C wrapper 总头文件
+include/wrapped/*.h               C wrapper API 头文件
+include/motionexample.h           示例动作辅助 API
+src/motionexample.cpp             站立示例动作实现
+lib/*.so                          预编译 DeepRobotics SDK 动态库
+lib/eigen3                        motionexample.cpp 使用的 Eigen 头文件
+URDF                              机器人模型文件
 ```
-请根据第4节中确定的运动主机地址修改`Sender()`中的目标IP。
 
-&nbsp;
-## 7 编译开发
-***main.cpp***中提供了机器狗站立的简单demo，并在完成站立一段时间后将控制权归还给底层控制器，进入阻尼保护模式：
+## 4 环境要求
+
+- Linux 开发主机或机器人运动主机。
+- Zig `0.16.0`。请确保你使用的 Zig 0.16 可执行文件已加入 `PATH`，或在命令中显式调用它。
+
+  ```bash
+  zig version
+  ```
+
+  期望输出：
+
+  ```text
+  0.16.0
+  ```
+
+- 构建目标需要和实际运行机器的架构一致：
+  - 开发 PC 通常为 `x86_64`；
+  - Lite3 运动主机通常为 `aarch64`。
+- 运行时需要能找到 `lib/` 中对应架构的 `.so` 动态库。
+
+## 5 机器人网络配置
+
+### 5.1 确定运动主机地址
+
+如果通过 Wi-Fi 连接，请查看开发主机拿到的 IP：
+
+- 如果网段是 `192.168.1.*`，运动主机通常是 `192.168.1.120`；
+- 如果网段是 `192.168.2.*`，运动主机通常是 `192.168.2.1`。
+
+如果通过背部网口连接，运动主机通常是 `192.168.1.120`。
+
+### 5.2 确定 SSH 用户名和密码
+
+绝影 Lite3 运动主机可能使用以下任意一组账号：
+
+| 用户名 | 密码 |
+| :-- | :-- |
+| `ysc` | `'`（英文单引号） |
+| `user` | `123456` |
+| `firefly` | `firefly` |
+
+尝试登录：
+
+```bash
+ssh <username>@<motion_host_ip>
+```
+
+### 5.3 配置机器人数据上报目标
+
+在运动主机上执行：
+
+```bash
+cd ~/jy_exe/conf
+vim network.toml
+```
+
+典型内容：
+
+```toml
+ip = '192.168.1.102'  # 接收机器人状态数据的 IP 地址
+target_port = 43897
+local_port = 43893
+```
+
+将 `ip` 设置为：
+
+- 如果 SDK 程序运行在机器人运动主机上，设置为运动主机 IP：`192.168.1.120` 或 `192.168.2.1`；
+- 如果 SDK 程序运行在开发 PC 上，设置为开发 PC 的静态 IP：`192.168.1.xxx` 或 `192.168.2.xxx`。
+
+### 5.4 旧版本运动程序的型号参数配置
+
+原始 README 中这部分对旧版机器人软件仍然有用，因此保留。
+
+在运动主机上检查 Deeprcs 版本：
+
+```bash
+cd ~/jy_exe/scripts
+./stop.sh
+./run.sh
+```
+
+<img src="./img/imgCheckVersion.png"/>
+
+如果用户名为 `user` 且 **Deeprcs Version** 早于 **1.4.24(97)**，或者用户名为 `firefly` 且 **Deeprcs Version** 早于 **1.4.21(94)**，请检查 `name.toml`：
+
+```bash
+cd ~/jy_exe/conf
+vim name.toml
+```
+
+如果内容为：
+
+```toml
+name = standard_1
+```
+
+请改为：
+
+```toml
+name = standard_2
+```
+
+如果终端显示新版版本界面，则无需修改 `name.toml`。如需打印日志：
+
+<img src="./img/newCheckVersion.png"/>
+
+```bash
+cd ~/jy_exe/scripts
+./show_log.sh
+```
+
+修改配置后重启运动程序：
+
+```bash
+cd ~/jy_exe/scripts
+sudo ./stop.sh
+sudo ./restart.sh
+```
+
+### 5.5 必要时配置 SDK 下发目标
+
+当前示例默认使用：
+
+```c
+SenderHandle send_cmd = Sender_create();
+```
+
+`Sender_create()` 会使用 wrapped SDK 内部默认的目标地址。如果你的机器人运动主机 IP 或端口不是默认值，请把示例改为：
+
+```c
+SenderHandle send_cmd = Sender_createWithIpPort("192.168.1.120", 43893);
+```
+
+Zig 示例也可以调用翻译后的同名 C 函数。
+
+## 6 使用 Zig 0.16 构建
+
+假设 Zig 0.16 可以通过 `zig` 命令调用：
+
+```bash
+zig build --summary all
+```
+
+默认目标为当前主机目标。也可以使用 Zig 标准 `-Dtarget` 选项：
+
+```bash
+zig build -Dtarget=x86_64-linux-gnu --summary all
+zig build -Dtarget=aarch64-linux-gnu --summary all
+```
+
+旧的快捷选项仍然支持：
+
+```bash
+zig build -Dplatform=x86_64 --summary all
+zig build -Dplatform=aarch64 --summary all
+```
+
+构建优化版本：
+
+```bash
+zig build -Doptimize=ReleaseFast --summary all
+zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast --summary all
+```
+
+构建产物安装到 `zig-out/`：
+
+```text
+zig-out/bin/Lite_motion_demo
+zig-out/bin/Lite_motion_demo_zig
+zig-out/lib/libLite_motion_demo_lib.a
+```
+
+如果需要同时保留 x86_64 和 aarch64 产物，请使用不同 prefix：
+
+```bash
+zig build -Dtarget=x86_64-linux-gnu --prefix zig-out-x86_64
+zig build -Dtarget=aarch64-linux-gnu --prefix zig-out-aarch64
+```
+
+## 7 作为另一个 Zig 包的依赖
+
+本仓库包含 `build.zig.zon`，可以被另一个 Zig build 包直接依赖，不需要 CMake。
+推荐用于纯 Zig 开发的模块是 `lite3_motion_sdk`。
+
+**运行时动态库不会因为导入模块而自动安装。** 在 consumer 包里使用 `dep.module("lite3_motion_sdk")` 只会让 SDK 参与编译和链接，不会自动把本仓库内置的 DeepRobotics `.so` 文件复制到 consumer 的安装目录。如果 consumer 希望得到自包含的 `zig-out` 目录，还需要显式安装 `lite3_dep.namedLazyPath("runtime_libs")`。
+
+消费者项目的 `build.zig.zon` 本地路径依赖示例：
+
+```zig
+.{
+    .name = .my_lite3_app,
+    .version = "0.1.0",
+    .fingerprint = 0x0000000000000000, // 替换为 `zig build` 提示的值。
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .lite3_motion_sdk = .{
+            .path = "../Lite3_MotionSDK_Zig",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
+```
+
+消费者项目的 `build.zig` 示例：
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const lite3_dep = b.dependency("lite3_motion_sdk", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "my_lite3_app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{
+                    .name = "lite3_motion_sdk",
+                    .module = lite3_dep.module("lite3_motion_sdk"),
+                },
+            },
+        }),
+    });
+
+    b.installArtifact(exe);
+
+    // 重要：Zig 不会因为 import 了某个依赖模块，就自动安装该依赖的
+    // 运行时动态库。这一段会把当前 target 对应的 DeepRobotics .so
+    // 文件复制到 zig-out/lib。
+    b.installDirectory(.{
+        .source_dir = lite3_dep.namedLazyPath("runtime_libs"),
+        .install_dir = .lib,
+        .install_subdir = "",
+    });
+}
+```
+
+`lite3_motion_sdk` 模块会给 ELF 可执行文件添加 `$ORIGIN/../lib` runpath。配合上面的 `installDirectory`，安装在 `zig-out/bin` 中的可执行文件可以直接找到 `zig-out/lib` 中复制出的动态库，无需设置 `LD_LIBRARY_PATH`。
+
+Zig 代码示例：
+
+```zig
+const std = @import("std");
+const sdk = @import("lite3_motion_sdk");
+
+pub fn main() void {
+    var cmd = std.mem.zeroes(sdk.RobotCmd);
+    _ = &cmd;
+
+    const sender = sdk.Sender_create();
+    defer sdk.Sender_destroy(sender);
+}
+```
+
+运行时，最终可执行文件仍然需要匹配架构的 DeepRobotics 动态库。上面的 consumer 构建示例会把它们安装到 `zig-out/lib`；如果你使用自定义部署布局，请把同一组 `.so` 复制到可执行文件期望的库目录，或手动设置 `LD_LIBRARY_PATH`。
+
+## 8 运行
+
+默认构建会把匹配架构的 DeepRobotics SDK 动态库复制到 `zig-out/lib`，并且可执行文件包含 `$ORIGIN/../lib` runpath。
+
+通过构建步骤运行 C 示例：
+
+```bash
+zig build run
+```
+
+或者直接运行安装后的产物：
+
+```bash
+zig-out/bin/Lite_motion_demo
+zig-out/bin/Lite_motion_demo_zig
+```
+
+如果部署文件时使用了其他目录布局，请保持可执行文件位于 `bin/` 且 `.so` 位于同级 `lib/`，或者手动设置 `LD_LIBRARY_PATH`。
+
+如果是交叉编译的 `aarch64` 产物，需要把可执行文件和匹配的 `lib/*aarch64.so` 拷贝到 ARM 主机上，并在目标机器上设置 `LD_LIBRARY_PATH`。
+
+> C 示例默认保留 `Sender_sendCmd(send_cmd, &robot_joint_cmd);` 注释，因此更适合作为通信检查入口。Zig 示例当前会在收到机器人数据更新后发送控制指令；在真实机器人上运行前必须确认通信和控制指令安全。
+
+## 9 通信检查与问题排查
+
+MotionSDK 使用 UDP：
+
+- 机器人状态数据接收端口：`43897`；
+- SDK 向运动主机下发指令端口：`43893`。
+
+建议按以下步骤检查：
+
+1. 确认开发主机和运动主机在同一网段。
+2. 在开发主机上 ping 运动主机。
+3. SSH 登录运动主机后，从运动主机 ping 开发主机静态 IP。
+4. 如果使用虚拟机，建议使用桥接网络并配置静态 IP。
+5. 确认 `~/jy_exe/conf/network.toml` 中的 `ip` 指向 SDK 可执行文件实际运行的主机。
+6. 在 SDK 中打印 IMU 或关节数据，确认是否收到状态包。部分上游示例在没有收到数据时会打印 `No data from the robot was received!!!!!!`。
+7. 检查指令下发时，先运行安全指令。如果机器人能够回零，说明 SDK 到机器人方向的指令通信正常。
+
+可在运动主机上抓包：
+
+```bash
+# SDK 运行在机器人运动主机上
+sudo tcpdump -x port 43897 -i lo
+
+# user 账号，SDK 运行在开发主机，开发主机通过 Wi-Fi 连接
+sudo tcpdump -x port 43897 -i p2p0
+
+# user 账号，SDK 运行在开发主机，开发主机通过背部网口连接
+sudo tcpdump -x port 43897 -i eth1
+
+# firefly 账号，SDK 运行在开发主机
+sudo tcpdump -x port 43897 -i eth0
+```
+
+如果没有数据上报，检查机器人运动程序是否在运行：
+
+```bash
+top
+```
+
+必要时重启运动程序：
+
+```bash
+cd ~/jy_exe/scripts
+sudo ./stop.sh
+sudo ./restart.sh
+```
+
+确认通信正常且控制指令安全后，可以在 `main.c` 中取消下面这行的注释以启用真实指令下发：
+
+```c
+Sender_sendCmd(send_cmd, &robot_joint_cmd);
+```
+
+## 10 API 速查
+
+### 10.1 Sender
+
+来自 `include/wrapped/sender.h`：
+
+```c
+SenderHandle Sender_create(void);
+SenderHandle Sender_createWithIpPort(const char *ip, uint16_t port);
+void Sender_destroy(SenderHandle handle);
+void Sender_robotStateInit(SenderHandle handle);
+void Sender_sendCmd(SenderHandle handle, const RobotCmd *robot_cmd);
+void Sender_controlGet(SenderHandle handle, uint32_t mode); // ROBOT or SDK
+```
+
+### 10.2 Receiver
+
+来自 `include/wrapped/receiver.h`：
+
+```c
+typedef void (*ReceiverCallback)(int instruction, void *user_data);
+
+ReceiverHandle *Receiver_create(void);
+void Receiver_destroy(ReceiverHandle *handle);
+void Receiver_startWork(ReceiverHandle *handle);
+void Receiver_registerCallback(
+    ReceiverHandle *handle,
+    ReceiverCallback callback,
+    void *user_data
+);
+RobotData *Receiver_getState(ReceiverHandle *handle);
+```
+
+示例中把指令 `0x0906` 视为机器人状态数据更新通知。
+
+### 10.3 Timer
+
+来自 `include/wrapped/dr_timer.h`：
+
+```c
+DRTimerHandle *DRTimer_create(void);
+void DRTimer_destroy(DRTimerHandle *timer);
+void DRTimer_init(DRTimerHandle *timer, int ms);
+bool DRTimer_interrupt(DRTimerHandle *timer);
+double DRTimer_getCurrentTime(DRTimerHandle *timer);
+double DRTimer_getIntervalTime(DRTimerHandle *timer, double start_time);
+```
+
+### 10.4 机器人数据与控制指令结构
+
+来自 `include/wrapped/robot_types.h`：
+
+- `RobotData` 包含 `tick`、`imu`、`joint_data` 和 `contact_force`。
+- `RobotCmd` 包含 12 个 `JointCmd`。
+- 腿顺序：`FL`、`FR`、`HL`、`HR`。
+- 每条腿关节顺序：`HipX`、`HipY`、`Knee`。
+- `JointCmd` 字段：`position`、`velocity`、`torque`、`kp`、`kd`。
+
+### 10.5 示例动作辅助函数
+
+来自 `include/motionexample.h`：
+
+```c
+void getInitData(LegData data, double time);
+void preStandUp(RobotCmd *cmd, double time, const RobotData *data_state);
+void standUp(RobotCmd *cmd, double time, const RobotData *data_state);
+```
+
+### 10.6 Zig 使用方式
+
+推荐导入：
+
+```zig
+const sdk = @import("lite3_motion_sdk");
+```
+
+因为 `lite3_motion_sdk` 会把 `wrapped.h` 和 `motionexample.h` 一起 translate-c，`preStandUp()`、`Sender_sendCmd()` 等函数使用的是同一套 `RobotCmd` / `RobotData` 类型。
+
+兼容旧示例的导入方式仍然可用：
+
+```zig
+const motion_sdk = @import("motion_sdk");
+const motionexample = @import("motionexample");
+```
+
+当同时使用这两个 raw 模块时，translate-c 会产生重复 C 类型，跨模块传递指针时可能需要指针转换。
+
+## 11 示例流程
 
 <img src="./img/demoFlow.png"/>
 
-**但为了确保SDK的安全使用，在*main.cpp*的原始代码中，第73行的下发指令代码是被注释掉的，因此机器狗默认只会回零但不会起立：**
-
-```c++
-//send_cmd->SendCmd(robot_joint_cmd);
-```
-
-> 注意：在取消注释前，开发者务必确保SDK与机器狗正常通讯（可参考“7.1 检查通讯”），并确保自己的下发控制指令正确，否则机器狗执行控制指令时可能会产生危险！
-
-### 7.1 检查通讯
-
-MotionSDK采用UDP与机器狗进行通讯。
-
-针对数据上报，可以在SDK里打印关节数据或陀螺仪数据等信息，以此判断是否收到机器狗上报的SDK数据；或者观察SDK运行时，是否打印connection refused，以此判断是否收到机器狗上报的SDK数据。
-
-针对指令下发，如果SDK运行后，机器狗做出回零动作，则证明SDK能成功下发指令到机器狗本体。
-
-- 首先对未取消下发指令注释的代码进行编译。
-
-	> 注意：编译前可以取消注释***main.cpp***原始代码中的第75行 `cout << robot_data->imu.acc_x << endl`，使SDK打印imu数据，以此判断是否收到机器狗上报的数据。
-
-- 进入解压得到的文件夹，在***CMakeLists.txt*** 的同级目录下新建 ***build*** 文件夹；
-
-	```bash
-	cd xxxxxxxx     # cd <path to where you want to create build directory>
-	mkdir build
-	```
-	> 注意：开发者可在任何地方创建 ***build*** 文件夹，但在编译时，`cmake` 指令须指向 ***CMakeLists.txt*** 所在的路径。
-
-- 打开 ***build*** 文件夹并编译；
-
-   - 如果主机是x86架构，在终端中输入：
-
-		```bash
-		cd build
-		cmake .. -DBUILD_PLATFORM=x86     # cmake <path to where the CMakeLists.txt is>
-		make -j
-		```
-		
-	- 如果主机是ARM架构，在终端中输入：
-
-		```bash
-		cd build
-		cmake .. -DBUILD_PLATFORM=arm     # cmake <path to where the CMakeLists.txt is>
-		make -j
-		```
-	
-- 编译结束后，会在 ***build*** 目录下生成一个名为 ***Lite_motion*** 的可执行文件，此即为我们代码编译出来的结果；
-
-- 在终端中继续输入以下命令行以运行程序（运行前请确保开发主机已连入机器狗网络）：
-
-	```bash
-	./Lite_motion
-	```
-	> 注意：为使机器狗能够顺利回零，请在运行程序前将机器狗调整到准备姿势。
-- 观察程序运行过程中机器狗是否回零，以及终端中打印机器狗上报数据是否正常。
-
-### 7.2 通讯问题排查
-
-如果SDK未接收到机器狗上报的数据，可按照下述步骤进行排查：
-
-- 首先检查开发主机是否与机器狗主机处于同一网段下（如果是在机器狗上运行SDK，此步骤可跳过）：将开发主机连到接机器狗的WiFi网络或背部网口，然后在开发主机上ping运动主机（运动主机地址参考第4节），ping通之后ssh连接到机器狗运动主机内，在运动主机内ping开发主机的静态IP。如果无法ping通，请尝试手动设置自己开发主机的IP地址，并再次按照第5节对配置文件进行修改。
-
-- 如果开发者的开发环境为虚拟机，建议把虚拟机网络连接方式改为桥接并手动设置虚拟机IP地址后重启虚拟机，并再次按照第5节对配置文件进行修改。
-
-如果仍收不到机器狗上报数据，可在机器狗运动主机上抓包：
-
-- 如果 **MotionSDK** 在机器人运动主机内运行，I运行`sudo tcpdump -x port 43897 -i lo`;
-
-- 如果运动主机用户名为`user`（用户名请参照第4节），**MotionSDK** 在开发者的开发主机内运行，且开发主机通过WiFi与机器狗连接，运行`sudo tcpdump -x port 43897 -i p2p0`；
-
-- 如果运动主机用户名为`user`，**MotionSDK** 在开发者的开发主机内运行，且开发主机通过背部网口与机器狗连接，运行`sudo tcpdump -x port 43897 -i eth1`；
-
-- 如果运动主机用户名为`firefly`，且 **MotionSDK** 在开发者的开发主机内运行，运行`sudo tcpdump -x port 43897 -i eth0`。
-
-执行抓包命令后等待2分钟，观察机器狗是否有原始数据上报。如果没有，输入top命令查看机器狗本体控制程序进程jy_exe是否正常运行，若jy_exe没有正常运行，参照以下指令重启运动程序：
-
-```bash
- cd ~/jy_exe
- sudo ./stop.sh
- sudo ./restart.sh
-```
-### 7.3 编译开发
-
-确保SDK与机器狗正常通讯，并确保自己的下发控制指令正确后，可以将***main.cpp***原始代码中第73行的下发指令代码`send_cmd->SendCmd(robot_joint_cmd)`取消注释，然后重新编译运行:
-
-- 删除之前生成的构建文件夹***build***：
-
-- 打开一个新的终端，新建一个空的 ***build*** 文件夹；
-
-	```bash
-	cd xxxxxxxx     # cd <path to where you want to create build directory>
-	mkdir build
-	```
-	
-- 打开 ***build*** 文件夹并编译；
-
-   - 如果主机是x86架构，在终端中输入：
-
-		```bash
-		cd build
-		cmake .. -DBUILD_PLATFORM=x86     # cmake <path to where the CMakeLists.txt is>
-		make -j
-		```
-		
-	- 如果主机是ARM架构，在终端中输入：
-
-		```bash
-		cd build
-		cmake .. -DBUILD_PLATFORM=arm     # cmake <path to where the CMakeLists.txt is>
-		make -j
-		```
-	
-- 编译结束后，会在 ***build*** 目录下生成一个名为 ***Lite_motion*** 的可执行文件，运行该文件时，机器狗将会执行下发的控制指令：
-
-	```bash
-	./Lite_motion
-	```
-> 注意：用户在使用Lite3执行算法和实验的过程中，请与机器狗保持至少5米距离，并将机器狗悬挂在调试架上避免意外造成人员和设备损伤。若实验过程中，机器狗摔倒或者用户想搬动机器狗位置，需要靠近机器狗时，用户应当使得机器狗处于急停状态或者使用 `sudo ./stop.sh` 命令关闭运动程序。
-&nbsp;
-## 8 示例代码
-
-本节对 ***main.cpp*** 进行说明。  
-
-定时器，用于设置算法周期，获得当前时间：
-
-```cpp
-DRTimer set_timer;
-set_timer.TimeInit(int);                              		  ///< Timer initialization, input: cycle; unit: ms
-set_timer.GetCurrentTime();                           		  ///< Obtain time for algorithm
-set_timer.TimerInterrupt()			      		  ///< Timer interrupt flag
-set_timer.GetIntervalTime(double);                    		  ///< Get the current time
-```
-
-SDK在绑定机器人的IP和端口后，获取控制权，发送关节控制指令：
-
-```cpp
-Sender* send_cmd = new Sender("192.168.1.120",43893); 		  ///< Create a sender thread
-send_cmd->RobotStateInit();                           		  ///< Reset all joints to zero and gain control right
-send_cmd->SetSend(RobotCmd); 			     		  ///< Send joint control command
-send_cmd->ControlGet(int);                            		  ///< Return the control right
-```
-
-SDK接收机器人下发的关节数据：
-
-```cpp
-Receiver* robot_data_recv = new Receiver();           		  ///< Create a thread for receiving and parsing
-robot_data_recv->GetState(); 			      		  ///< Receive data from 12 joints
-robot_data_recv->RegisterCallBack(CallBack);			    ///< Registering Callbacks
-```
-
-SDK接收到的关节数据将保存在`robot_data`中：
-
-```cpp
-RobotData *robot_data = &robot_data_recv->GetState(); 		  ///< Saving joint data to the robot_data
-///< Left front leg：fl_leg[3], the sequence is FL_HipX, FL_HipY, FL_Knee
-///< Right front leg：fr_leg[3], the sequence is FR_HipX, FR_HipY, FR_Knee
-///< Left hind leg：hl_leg[3], the sequence is HL_HipX, HL_HipY, HL_Knee
-///< Right hind leg：hr_leg[3], the sequence is HR_HipX, HR_HipY, HR_Knee
-///< All joints：leg_force[12]/joint_data[12], the sequence is FL_HipX, FL_HipY, FL_Knee, FR_HipX, FR_HipY, FR_Knee, HL_HipX, HL_HipY, HL_Knee, HR_HipX, HR_HipY, HR_Knee
-	
-robot_data->contact_force.fl_leg[]				  ///< Contact force on left front foot in X-axis, Y-axis and Z-axis
-robot_data->contact_force.fr_leg[]				  ///< Contact force on right front foot in X-axis, Y-axis and Z-axis
-robot_data->contact_force.hl_leg[]				  ///< Contact force on left hind foot in X-axis, Y-axis and Z-axis
-robot_data->contact_force.hr_leg[]				  ///< Contact force on right hind foot in X-axis, Y-axis and Z-axis
-robot_data->contact_force.leg_force[]			          ///< Contact force on all feet
-	
-robot_data->tick						  ///< Cycle of operation
-	
-robot_data->imu							  ///< IMU data	
-robot_data->imu.acc_x						  ///< Acceleration on X-axis
-robot_data->imu.acc_y						  ///< Acceleration on Y-axis
-robot_data->imu.acc_z						  ///< Acceleration on Z-axis
-robot_data->imu.angle_pitch					  ///< Pitch angle
-robot_data->imu.angle_roll					  ///< Roll angle
-robot_data->imu.angle_yaw					  ///< Yaw angle
-robot_data->imu.angular_velocity_pitch			  	  ///< Pitch angular velocity
-robot_data->imu.angular_velocity_roll			  	  ///< Roll angular velocity
-robot_data->imu.angular_velocity_yaw		   	 	  ///< Yaw angular velocity
-robot_data->imu.buffer_byte					  ///< Buffer data
-robot_data->imu.buffer_float					  ///< Buffer data
-robot_data->imu.timestamp					  ///< Time when the data is obtained
-
-robot_data->joint_data						  ///< Motor status
-robot_data->joint_data.fl_leg[].position		  	  ///< Motor position of left front leg
-robot_data->joint_data.fl_leg[].temperature	  		  ///< Motor temperature of left front leg
-robot_data->joint_data.fl_leg[].torque		 	  ///< Motor torque of left front leg 
-robot_data->joint_data.fl_leg[].velocity		 	  ///< Motor velocity of left front leg
-robot_data->joint_data.joint_data              		  ///< All joint data
-```
-
-机器人关节控制指令：
-
-```cpp
-RobotCmd robot_joint_cmd;  					  ///< Target data of each joint
-///< Left front leg：fl_leg[3], the sequence is FL_HipX, FL_HipY, FL_Knee
-///< Right front leg：fr_leg[3], the sequence is FR_HipX, FR_HipY, FR_Knee
-///< Left hind leg：hl_leg[3], the sequence is HL_HipX, HL_HipY, HL_Knee
-///< Right hind leg：hr_leg[3], the sequence is HR_HipX, HR_HipY, HR_Knee
-///< All joints：leg_force[12]/joint_data[12], the sequence is FL_HipX, FL_HipY, FL_Knee, FR_HipX, FR_HipY, FR_Knee, HL_HipX, HL_HipY, HL_Knee, HR_HipX, HR_HipY, HR_Knee
-
-robot_joint_cmd.fl_leg[]->kd;					  ///< Kd of left front leg
-robot_joint_cmd.fl_leg[]->kp;					  ///< Kp of left front leg
-robot_joint_cmd.fl_leg[]->position;				  ///< Position of left front leg
-robot_joint_cmd.fl_leg[]->torque;				  ///< Torue of left front leg
-robot_joint_cmd.fl_leg[]->velocity;				  ///< Velocity of left front leg
-```
-
-机器人站立的简单demo：  
-
-1. 将机器人腿收起来（回零），为站立做准备；  
-
-2. 记录下当前时间与关节数据；  
-
-3. 机器人起立。
-
-```cpp
-MotionExample robot_set_up_demo;                      		  ///< Demo for testing
-
-/// @brief Spend 1 sec drawing the robot's legs in and preparing to stand
-/// @param cmd Send control command
-/// @param time Current timestamp
-/// @param data_state Real-time status data of robot
-robot_set_up_demo.PreStandUp(robot_joint_cmd,now_time,*robot_data);	
-
-/// @brief Only the current time and angle are recorded
-/// @param data Current joint data
-/// @param time Current timestamp
-robot_set_up_demo.GetInitData(robot_data->motor_state,now_time);	
-
-/// @brief Spend 1.5 secs standing up
-/// @param cmd Send control command
-/// @param time Current timestamp
-/// @param data_state Real-time status data of robot
-robot_set_up_demo.StandUp(robot_joint_cmd,now_time,*robot_data);
-```
-
-
-&nbsp;
-
-## 其他注意事项
-
-1. Lite3运动主机是ARM架构的，如果开发者想在运动主机上运行自己的程序，需要注意。
-
-2. WiFi通讯受网络环境干扰产生的通讯延迟波动，可能对控制频率在500Hz以上的控制器有一定的影响。
-
-
-
-
+示例程序流程：
+
+1. 创建 `Sender`、`Receiver` 和 `DRTimer`。
+2. 注册 receiver 回调，用于检测机器人状态更新指令 `0x0906`。
+3. 启动 receiver，并初始化 1 ms 控制定时器。
+4. 调用 `Sender_robotStateInit()` 使关节回零并获取控制权。
+5. 使用 `getInitData()` 记录初始关节数据。
+6. 使用 `preStandUp()` 和 `standUp()` 生成控制指令。
+7. 仅在收到新的机器人数据后发送控制指令。
+8. 使用 `Sender_controlGet(send_cmd, ROBOT)` 归还控制权。
+
+## 12 其他注意事项
+
+1. Lite3 运动主机是 ARM/aarch64 架构，在运动主机上运行时请使用 `-Dtarget=aarch64-linux-gnu` 或 `-Dplatform=aarch64` 构建。
+2. Wi-Fi 延迟和丢包会影响高频控制器，控制实验建议优先使用有线网络。
+3. `lib/eigen3` 是 vendored 第三方代码，其上游文档保持原样，不随本仓库文档一起改写。
