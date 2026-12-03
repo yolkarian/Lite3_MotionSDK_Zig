@@ -251,9 +251,9 @@ Commands used by this SDK:
 | :-- | :-- | :-- | :-- |
 | `0x0906` | robot → host | 336-byte `RobotData` | state update |
 | `0x111` | host → robot | 240-byte `RobotCmd` | joint command |
-| `0x113` | host → robot | none | release control to the robot |
-| `0x114` | host → robot | none | acquire control for the SDK |
-| `0x31010c05` | host → robot | none | move all joints back to zero |
+| `0x113` | host → robot | none (single value 0) | release control to the robot |
+| `0x114` | host → robot | none (single value 0) | acquire control for the SDK |
+| `0x31010c05` | host → robot | none (single value 0) | move all joints back to zero |
 
 Ports:
 

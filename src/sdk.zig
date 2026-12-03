@@ -138,21 +138,21 @@ pub const Sender = struct {
                 var zero_command = std.mem.zeroes(protocol.RobotCmd);
                 self.sendCmd(&zero_command);
                 sleepNs(2 * std.time.ns_per_s);
-                self.sendParameters(protocol.cmd_release_control, &.{});
+                self.sendValue(protocol.cmd_release_control, 0);
             },
-            .sdk => self.sendParameters(protocol.cmd_acquire_control, &.{}),
+            .sdk => self.sendValue(protocol.cmd_acquire_control, 0),
         }
     }
 
     pub fn allJointBackZero(self: *Sender) void {
-        self.sendParameters(protocol.cmd_all_joint_back_zero, &.{});
+        self.sendValue(protocol.cmd_all_joint_back_zero, 0);
     }
 
     pub fn robotStateInit(self: *Sender) void {
-        self.sendParameters(protocol.cmd_all_joint_back_zero, &.{});
+        self.sendValue(protocol.cmd_all_joint_back_zero, 0);
         sleepNs(7 * std.time.ns_per_s);
-        self.sendParameters(protocol.cmd_acquire_control, &.{});
-        self.sendParameters(protocol.cmd_acquire_control, &.{});
+        self.sendValue(protocol.cmd_acquire_control, 0);
+        self.sendValue(protocol.cmd_acquire_control, 0);
     }
 
     pub fn setCmd(self: *Sender, code: u32, value: u32) void {

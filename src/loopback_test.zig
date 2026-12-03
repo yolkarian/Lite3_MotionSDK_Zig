@@ -119,11 +119,15 @@ fn testSender() !void {
     const control_packet = try receive(listener.fd, &buffer, 1000);
     const control_frame = protocol.decodeFrame(control_packet) orelse return error.TestFailed;
     try check(control_frame.code == protocol.cmd_acquire_control, "controlGet code");
+    try check(control_frame.kind == .single_value, "controlGet kind");
+    try check(control_frame.arg == 0, "controlGet value");
 
     sender.allJointBackZero();
     const zero_packet = try receive(listener.fd, &buffer, 1000);
     const zero_frame = protocol.decodeFrame(zero_packet) orelse return error.TestFailed;
     try check(zero_frame.code == protocol.cmd_all_joint_back_zero, "allJointBackZero code");
+    try check(zero_frame.kind == .single_value, "allJointBackZero kind");
+    try check(zero_frame.arg == 0, "allJointBackZero value");
 
     std.debug.print("ok sender\n", .{});
 }
