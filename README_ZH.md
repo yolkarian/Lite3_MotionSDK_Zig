@@ -1,10 +1,10 @@
-# 绝影 Lite3 运动控制 SDK（Zig 0.16）
+# 绝影 Lite3 运动控制 SDK（Zig 0.17）
 
 [English](./README.md)
 
 <img src="./img/testFlow.png"/>
 
-本仓库是 DeepRobotics 绝影 Lite3 MotionSDK C 包装接口的 Zig 0.16 适配版本。
+本仓库是 DeepRobotics 绝影 Lite3 MotionSDK C 包装接口的 Zig 0.17 适配版本。
 当前会构建：
 
 - C 示例程序：`Lite_motion_demo`，入口为 `main.c`；
@@ -21,7 +21,7 @@
 3. [仓库结构](#3-仓库结构)
 4. [环境要求](#4-环境要求)
 5. [机器人网络配置](#5-机器人网络配置)
-6. [使用 Zig 0.16 构建](#6-使用-zig-016-构建)
+6. [使用 Zig 0.17 构建](#6-使用-zig-017-构建)
 7. [作为另一个 Zig 包的依赖](#7-作为另一个-zig-包的依赖)
 8. [运行](#8-运行)
 9. [通信检查与问题排查](#9-通信检查与问题排查)
@@ -31,7 +31,7 @@
 
 ## 1 当前状态
 
-- 构建系统：Zig build system，已使用 Zig `0.16.0` 验证。
+- 构建系统：Zig build system，已使用 Zig `0.17.1` 验证。
 - 支持构建目标：`x86_64-linux-gnu` 和 `aarch64-linux-gnu`。
 - 仓库内置 SDK 动态库：
   - `lib/libdeeprobotics_legged_sdk_x86_64.so`
@@ -89,7 +89,7 @@ T = kp * (pos_goal - pos_real) + kd * (vel_goal - vel_real) + torque_ff
 ## 3 仓库结构
 
 ```text
-build.zig                         Zig 0.16 构建脚本
+build.zig                         Zig 0.17 构建脚本
 build.zig.zon                     Zig 包清单
 main.c                            C 示例
 main.zig                          Zig 示例
@@ -106,7 +106,7 @@ URDF                              机器人模型文件
 ## 4 环境要求
 
 - Linux 开发主机或机器人运动主机。
-- Zig `0.16.0`。请确保你使用的 Zig 0.16 可执行文件已加入 `PATH`，或在命令中显式调用它。
+- Zig `0.17.1`。请确保你使用的 Zig 0.17 可执行文件已加入 `PATH`，或在命令中显式调用它。
 
   ```bash
   zig version
@@ -115,7 +115,7 @@ URDF                              机器人模型文件
   期望输出：
 
   ```text
-  0.16.0
+  0.17.1
   ```
 
 - 构建目标需要和实际运行机器的架构一致：
@@ -238,9 +238,9 @@ SenderHandle send_cmd = Sender_createWithIpPort("192.168.1.120", 43893);
 
 Zig 示例也可以调用翻译后的同名 C 函数。
 
-## 6 使用 Zig 0.16 构建
+## 6 使用 Zig 0.17 构建
 
-假设 Zig 0.16 可以通过 `zig` 命令调用：
+假设 Zig 0.17 可以通过 `zig` 命令调用：
 
 ```bash
 zig build --summary all
@@ -296,7 +296,7 @@ zig build -Dtarget=aarch64-linux-gnu --prefix zig-out-aarch64
     .name = .my_lite3_app,
     .version = "0.1.0",
     .fingerprint = 0x0000000000000000, // 替换为 `zig build` 提示的值。
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .lite3_motion_sdk = .{
             .path = "../Lite3_MotionSDK_Zig",

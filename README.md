@@ -1,10 +1,10 @@
-# Jueying Lite3 Motion SDK (Zig 0.16)
+# Jueying Lite3 Motion SDK (Zig 0.17)
 
 [简体中文](./README_ZH.md)
 
 <img src="./img/testFlowEN.png"/>
 
-This repository contains a Zig 0.16-compatible build of the DeepRobotics Jueying Lite3 MotionSDK wrapper.
+This repository contains a Zig 0.17-compatible build of the DeepRobotics Jueying Lite3 MotionSDK wrapper.
 It builds:
 
 - a C demo executable: `Lite_motion_demo` from `main.c`;
@@ -21,7 +21,7 @@ It builds:
 3. [Repository layout](#3-repository-layout)
 4. [Requirements](#4-requirements)
 5. [Robot network setup](#5-robot-network-setup)
-6. [Build with Zig 0.16](#6-build-with-zig-016)
+6. [Build with Zig 0.17](#6-build-with-zig-017)
 7. [Use from another Zig package](#7-use-from-another-zig-package)
 8. [Run](#8-run)
 9. [Communication check and troubleshooting](#9-communication-check-and-troubleshooting)
@@ -31,7 +31,7 @@ It builds:
 
 ## 1 Current status
 
-- Build system: Zig build system, tested with Zig `0.16.0`.
+- Build system: Zig build system, tested with Zig `0.17.1`.
 - Supported build targets: `x86_64-linux-gnu` and `aarch64-linux-gnu`.
 - Bundled SDK libraries:
   - `lib/libdeeprobotics_legged_sdk_x86_64.so`
@@ -89,7 +89,7 @@ Control parameter examples:
 ## 3 Repository layout
 
 ```text
-build.zig                         Zig 0.16 build script
+build.zig                         Zig 0.17 build script
 build.zig.zon                     Zig package manifest
 main.c                            C demo
 main.zig                          Zig demo
@@ -106,7 +106,7 @@ URDF                              Robot model files
 ## 4 Requirements
 
 - Linux development host or robot motion host.
-- Zig `0.16.0`. Make sure the Zig 0.16 executable you use is on `PATH` or invoke it explicitly.
+- Zig `0.17.1`. Make sure the Zig 0.17 executable you use is on `PATH` or invoke it explicitly.
 
   ```bash
   zig version
@@ -115,7 +115,7 @@ URDF                              Robot model files
   Expected output:
 
   ```text
-  0.16.0
+  0.17.1
   ```
 
 - A target architecture matching where you will run the executable:
@@ -238,9 +238,9 @@ SenderHandle send_cmd = Sender_createWithIpPort("192.168.1.120", 43893);
 
 The Zig demo can call the same translated C function.
 
-## 6 Build with Zig 0.16
+## 6 Build with Zig 0.17
 
-With Zig 0.16 available as `zig`:
+With Zig 0.17 available as `zig`:
 
 ```bash
 zig build --summary all
@@ -296,7 +296,7 @@ Example consumer `build.zig.zon` using a local path dependency:
     .name = .my_lite3_app,
     .version = "0.1.0",
     .fingerprint = 0x0000000000000000, // Replace with the value suggested by `zig build`.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .lite3_motion_sdk = .{
             .path = "../Lite3_MotionSDK_Zig",
