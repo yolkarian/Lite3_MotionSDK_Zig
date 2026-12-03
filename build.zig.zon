@@ -7,15 +7,10 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "include",
         "src",
-        "lib",
-        "main.c",
-        "main.zig",
         "README.md",
         "README_ZH.md",
         "LICENSE",
-        "URDF",
         "img",
     },
 }
