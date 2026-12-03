@@ -1,59 +1,38 @@
-# Jueying Lite3 Motion SDK (Zig 0.17)
+# Jueying Lite3 Motion SDK (official `.so`, Zig 0.17)
 
 [简体中文](./README_ZH.md)
 
 <img src="./img/testFlowEN.png"/>
 
-This repository contains a Zig 0.17-compatible build of the DeepRobotics Jueying Lite3 MotionSDK wrapper.
-It builds:
+Zig bindings to the official DeepRobotics Jueying Lite3 Motion SDK shared
+library.
 
-- a C demo executable: `Lite_motion_demo` from `main.c`;
-- a Zig demo executable: `Lite_motion_demo_zig` from `main.zig`;
-- a static helper library: `libLite_motion_demo_lib.a` from `src/motionexample.cpp`;
-- Zig modules that can be imported by this package or by another Zig build package.
+This branch links **only** the official
+`libdeeprobotics_legged_sdk_{x86_64,aarch64}.so`. The old hand-written C ABI
+wrapper (`libdeeprobotics_legged_wrapped_sdk_*.so`) is removed. The Zig side
+calls the vendor C++ methods directly through their Itanium ABI symbol names;
+no C++ compiler and no wrapper source are needed.
 
-> **Safety notice:** Joint-level control can move the robot unexpectedly. Keep the robot suspended on a test stand, keep people at least 5 m away, verify communication first, and be ready to emergency-stop or stop `jy_exe` on the robot.
+The sibling `pure-zig` branch goes one step further and removes the official
+`.so` too, by implementing the UDP protocol directly in Zig.
 
-## Contents
-
-1. [Current status](#1-current-status)
-2. [MotionSDK control model](#2-motionsdk-control-model)
-3. [Repository layout](#3-repository-layout)
-4. [Requirements](#4-requirements)
-5. [Robot network setup](#5-robot-network-setup)
-6. [Build with Zig 0.17](#6-build-with-zig-017)
-7. [Use from another Zig package](#7-use-from-another-zig-package)
-8. [Run](#8-run)
-9. [Communication check and troubleshooting](#9-communication-check-and-troubleshooting)
-10. [API quick reference](#10-api-quick-reference)
-11. [Demo flow](#11-demo-flow)
-12. [Other notes](#12-other-notes)
+> **Safety notice:** Joint-level control can move the robot unexpectedly. Keep
+> the robot suspended on a test stand, keep people at least 5 m away, verify
+> communication first, and be ready to emergency-stop or stop `jy_exe` on the
+> robot.
 
 ## 1 Current status
 
 - Build system: Zig build system, tested with Zig `0.17.1`.
-- Supported build targets: `x86_64-linux-gnu` and `aarch64-linux-gnu`.
-- Bundled SDK libraries:
-  - `lib/libdeeprobotics_legged_sdk_x86_64.so`
-  - `lib/libdeeprobotics_legged_wrapped_sdk_x86_64.so`
-  - `lib/libdeeprobotics_legged_sdk_aarch64.so`
-  - `lib/libdeeprobotics_legged_wrapped_sdk_aarch64.so`
-- This fork does **not** use the old CMake / `main.cpp` workflow. Use `zig build` instead.
-
-Exposed Zig modules:
-
-| Module | Purpose |
-| :-- | :-- |
-| `lite3_motion_sdk` | Recommended module for Zig-only development. It translates the SDK wrapper and demo helper headers together, so `RobotCmd` / `RobotData` are shared types. |
-| `motion_sdk` | Raw wrapped SDK C API only. Use this if you do not need the demo helper functions. |
-| `motionexample` | Raw demo helper C API. Kept for compatibility; when imported together with `motion_sdk`, duplicate translated C types may require pointer casts. |
-| `Lite3_MotionSDK` | Legacy alias for the raw SDK module. |
-
-Upstream SDK changelog retained from the original README:
-
-- `V1.0` (2023-03-31): first release.
-- `V1.1` (2023-05-16): added `RegisterCallBack` in `received.h`; demo printout changed from joint torque to IMU angular acceleration.
-- `V1.2` (2024-01-25): added `OnMessageUpdate(uint32_t code)` / `is_message_updated_`; command sending is intended to happen only after SDK receives robot data update instruction `0x0906`.
+- Supported targets: `x86_64-linux-gnu` and `aarch64-linux-gnu`. The official
+  library is glibc-based, so the target ABI must be `gnu`.
+- Artifacts:
+  - `zig-out/bin/Lite_motion_demo` — stand-up demo;
+  - `zig-out/bin/lite3_loopback_test` — vendor-binding test, no robot required;
+  - `zig-out/lib/libdeeprobotics_legged_sdk_<arch>.so` — the official library.
+- Unit tests for the portable data types and motion helpers run on the build
+  host with `zig build test`.
+- No wrapper `.so`, no C/C++ sources, no `translate-c`, no Eigen.
 
 ## 2 MotionSDK control model
 
@@ -63,15 +42,20 @@ Upstream SDK changelog retained from the original README:
 pos_goal, vel_goal, kp, kd, torque_ff
 ```
 
-When SDK sends joint commands to the robot, the underlying controller gives SDK commands priority and distributes them to the 12 joints. The final joint command is:
+When SDK sends joint commands to the robot, the underlying controller gives SDK
+commands priority and distributes them to the 12 joints. The final joint command
+is:
 
 ```text
 T = kp * (pos_goal - pos_real) + kd * (vel_goal - vel_real) + torque_ff
 ```
 
-The motor driver converts the final joint torque command into desired current and performs closed-loop control at 20 kHz.
+The motor driver converts the final joint torque command into desired current
+and performs closed-loop control at 20 kHz.
 
-If the underlying controller does not receive SDK commands for more than about 1 second, it retrieves control, enters damping protection mode, and later clears joint commands.
+If the underlying controller does not receive SDK commands for more than about
+1 second, it retrieves control, enters damping protection mode, and later clears
+joint commands.
 
 <img src="./img/MotionControlFlowEN.png"/>
 
@@ -89,50 +73,52 @@ Control parameter examples:
 ## 3 Repository layout
 
 ```text
-build.zig                         Zig 0.17 build script
-build.zig.zon                     Zig package manifest
-main.c                            C demo
-main.zig                          Zig demo
-include/lite3_motion_sdk.h        Combined header for the recommended Zig module
-include/wrapped.h                 Umbrella C wrapper header translated by Zig
-include/wrapped/*.h               C wrapper API headers
-include/motionexample.h           Demo motion helper API
-src/motionexample.cpp             Demo stand-up helper implementation
-lib/*.so                          Prebuilt DeepRobotics SDK shared libraries
-lib/eigen3                        Vendored Eigen headers used by motionexample.cpp
-URDF                              Robot model files
+src/types.zig            RobotCmd / RobotData layouts used by the vendor ABI
+src/vendor.zig           direct C++ ABI bindings: Sender and Receiver
+src/timer.zig            monotonic 1 kHz timer (plain Zig)
+src/motion.zig           stand-up helpers (plain Zig port of the demo)
+src/lite3_motion_sdk.zig public Zig module
+src/main.zig             stand-up demo
+src/loopback_test.zig    Linux binding test, no robot required
+src/tests.zig            host unit tests for layouts and motion math
+lib/libdeeprobotics_legged_sdk_x86_64.so
+lib/libdeeprobotics_legged_sdk_aarch64.so
+build.zig
+build.zig.zon
+img/                     README images
+URDF/                    robot model submodule (not required to build)
 ```
 
 ## 4 Requirements
 
-- Linux development host or robot motion host.
-- Zig `0.17.1`. Make sure the Zig 0.17 executable you use is on `PATH` or invoke it explicitly.
+- Zig `0.17.1`:
 
   ```bash
   zig version
   ```
 
-  Expected output:
-
-  ```text
-  0.17.1
-  ```
-
-- A target architecture matching where you will run the executable:
+- A Linux target matching the official library:
   - development PC: usually `x86_64`;
-  - Lite3 motion host: usually `aarch64`.
-- Runtime access to the matching `.so` files in `lib/`.
+  - Lite3 motion host: `aarch64`.
+- At runtime: glibc and `libstdc++.so.6`. The official `.so` already depends on
+  them, so a system that can run the DeepRobotics demo can run this one.
+- No C++ compiler, no SDK headers, and no wrapper library are required to
+  build.
 
 ## 5 Robot network setup
 
 ### 5.1 Motion host address
 
-When connecting to the robot via Wi-Fi, check the IP address assigned to your development host:
+When connecting to the robot via Wi-Fi, check the IP address assigned to your
+development host:
 
-- if the network segment is `192.168.1.*`, the motion host is usually `192.168.1.120`;
-- if the network segment is `192.168.2.*`, the motion host is usually `192.168.2.1`.
+- if the network segment is `192.168.1.*`, the motion host is usually
+  `192.168.1.120`;
+- if the network segment is `192.168.2.*`, the motion host is usually
+  `192.168.2.1`.
 
-When connecting via the Ethernet port, the motion host is usually `192.168.1.120`.
+When connecting via the Ethernet port, the motion host is usually
+`192.168.1.120`.
 
 ### 5.2 SSH username and password
 
@@ -143,12 +129,6 @@ Jueying Lite3 motion hosts may use one of these credential pairs:
 | `ysc` | `'` (single quote) |
 | `user` | `123456` |
 | `firefly` | `firefly` |
-
-Try them with:
-
-```bash
-ssh <username>@<motion_host_ip>
-```
 
 ### 5.3 Configure the robot data upload target
 
@@ -169,14 +149,13 @@ local_port = 43893
 
 Set `ip` to:
 
-- the motion host IP (`192.168.1.120` or `192.168.2.1`) if this SDK runs on the robot motion host;
-- the static IP of your development host (`192.168.1.xxx` or `192.168.2.xxx`) if this SDK runs on your PC.
+- the motion host IP (`192.168.1.120` or `192.168.2.1`) if the demo runs on the
+  robot motion host;
+- the static IP of your development host if the demo runs on your PC.
 
-### 5.4 Configure robot model parameters on older motion programs
+### 5.4 Robot model parameters on older motion programs
 
-This original README section is still relevant for older robot software.
-
-Check Deeprcs version on the motion host:
+Check the Deeprcs version on the motion host:
 
 ```bash
 cd ~/jy_exe/scripts
@@ -186,26 +165,17 @@ cd ~/jy_exe/scripts
 
 <img src="./img/imgCheckVersion.png"/>
 
-If the username is `user` and **Deeprcs Version** is earlier than **1.4.24(97)**, or if the username is `firefly` and **Deeprcs Version** is earlier than **1.4.21(94)**, check `name.toml`:
+If the username is `user` and **Deeprcs Version** is earlier than
+**1.4.24(97)**, or if the username is `firefly` and **Deeprcs Version** is
+earlier than **1.4.21(94)**, check `name.toml`:
 
 ```bash
 cd ~/jy_exe/conf
 vim name.toml
 ```
 
-If it contains:
-
-```toml
-name = standard_1
-```
-
-change it to:
-
-```toml
-name = standard_2
-```
-
-If the newer version screen is shown, no `name.toml` change is needed. To print logs:
+Change `name = standard_1` to `name = standard_2`. Newer versions do not need
+this change. To print logs:
 
 <img src="./img/newCheckVersion.png"/>
 
@@ -222,177 +192,121 @@ sudo ./stop.sh
 sudo ./restart.sh
 ```
 
-### 5.5 Configure the SDK send target if needed
-
-The demos currently use:
-
-```c
-SenderHandle send_cmd = Sender_create();
-```
-
-`Sender_create()` uses the default destination compiled into the wrapped SDK. If your robot uses a different motion host IP or port, change the demo to use:
-
-```c
-SenderHandle send_cmd = Sender_createWithIpPort("192.168.1.120", 43893);
-```
-
-The Zig demo can call the same translated C function.
-
-## 6 Build with Zig 0.17
+## 6 Build
 
 With Zig 0.17 available as `zig`:
 
 ```bash
 zig build --summary all
-```
-
-The default target is the native host target. You can also use Zig's standard `-Dtarget` option:
-
-```bash
 zig build -Dtarget=x86_64-linux-gnu --summary all
 zig build -Dtarget=aarch64-linux-gnu --summary all
 ```
 
-The legacy shortcut is still supported:
+Build an optimized binary:
 
 ```bash
-zig build -Dplatform=x86_64 --summary all
-zig build -Dplatform=aarch64 --summary all
-```
-
-Build optimized binaries:
-
-```bash
-zig build -Doptimize=ReleaseFast --summary all
 zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast --summary all
 ```
 
-Installed artifacts are written to `zig-out/`:
+Installed artifacts:
 
 ```text
 zig-out/bin/Lite_motion_demo
-zig-out/bin/Lite_motion_demo_zig
-zig-out/lib/libLite_motion_demo_lib.a
+zig-out/lib/libdeeprobotics_legged_sdk_<arch>.so
 ```
 
-If you want to keep x86_64 and aarch64 outputs at the same time, use separate prefixes:
+The executable contains the runpath `$ORIGIN/../lib`, so the `bin/` and `lib/`
+layout works after copying `zig-out` as a whole. The official `.so` is a runtime
+dependency; there is no wrapper library to install.
+
+Run the host unit tests:
 
 ```bash
-zig build -Dtarget=x86_64-linux-gnu --prefix zig-out-x86_64
-zig build -Dtarget=aarch64-linux-gnu --prefix zig-out-aarch64
+zig build test --summary all
 ```
 
-## 7 Use from another Zig package
+Build and run the vendor-binding loopback test on any Linux host:
 
-This repository includes `build.zig.zon` and can be consumed by another Zig build package without CMake.
-The recommended module for Zig-only development is `lite3_motion_sdk`.
+```bash
+zig build loopback -Dtarget=x86_64-linux-gnu
+zig-out/bin/lite3_loopback_test
+```
 
-**Runtime shared libraries are not installed automatically by module import.** Importing `dep.module("lite3_motion_sdk")` makes the SDK available for compilation and linking, but it does not by itself copy the bundled DeepRobotics `.so` files into the consumer package's install prefix. A consumer package should also install `lite3_dep.namedLazyPath("runtime_libs")` if it wants a self-contained `zig-out` layout.
+The loopback test checks:
 
-Example consumer `build.zig.zon` using a local path dependency:
+- the frame produced by the vendor `Sender::SendCmd`;
+- the vendor zero-size control commands;
+- `Receiver` construction, state parsing and `GetState`;
+- the 1 kHz timer.
+
+If you build on macOS, `zig build` skips the Linux-only artifacts and prints a
+warning; `zig build test` still works.
+
+## 7 How the vendor bindings work
+
+`libdeeprobotics_legged_sdk_*.so` only exports C++ symbols. `src/vendor.zig`
+declares the methods by their Itanium ABI names, for example:
 
 ```zig
-.{
-    .name = .my_lite3_app,
-    .version = "0.1.0",
-    .fingerprint = 0x0000000000000000, // Replace with the value suggested by `zig build`.
-    .minimum_zig_version = "0.17.1",
-    .dependencies = .{
-        .lite3_motion_sdk = .{
-            .path = "../Lite3_MotionSDK_Zig",
-        },
-    },
-    .paths = .{
-        "build.zig",
-        "build.zig.zon",
-        "src",
-    },
-}
+extern fn @"_ZN6Sender7SendCmdER8RobotCmd"(self: *anyopaque, cmd: *const RobotCmd) void;
+extern fn @"_ZN8Receiver8GetStateEv"(self: *anyopaque) *const RobotData;
 ```
 
-Example consumer `build.zig`:
+The objects are constructed in over-aligned byte buffers. Their sizes and field
+offsets are taken from the shipped binaries:
 
-```zig
-const std = @import("std");
+| Object | Size | Details |
+| :-- | :-- | :-- |
+| `Sender` | 248 bytes | `RobotCmd` at 0, `UDPSocket*` at 240 |
+| `Receiver` | 368 bytes | `RobotData` at 0, `std::function` callback at 336 |
+| `UDPSocket` | 104 bytes | `sockaddr_in` at 12, fd at 32 |
 
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+Vendor quirks handled by the binding:
 
-    const lite3_dep = b.dependency("lite3_motion_sdk", .{
-        .target = target,
-        .optimize = optimize,
-    });
+1. The default `Sender()` constructor connects to `192.168.1.120:43897`, while
+   the two-argument constructor in the official demo uses port `43893`.
+   Constructing the two-argument version needs a libstdc++ `std::string`, so the
+   binding uses the default constructor, patches `UDPSocket::address` and calls
+   `connect()` again with the requested endpoint.
+2. `Sender::SetCmd(code, value)` is broken in the shipped library: for a
+   non-zero value, `CmdDone` copies from a null pointer and crashes. This
+   binding does not expose `SetCmd`.
+3. Zero-size commands (`0x113`, `0x114`, `0x31010c05`) are sent by the vendor as
+   single-value frames (`type = 0`, `value = 0`, 12 bytes), not as empty
+   parameter frames.
+4. The `Receiver` constructor already starts the receive thread and binds
+   `0.0.0.0:43897`; do not call `StartWork()` again.
+5. Registering a callback needs `std::function<void(int)>`, which cannot be
+   built without libstdc++ internals. The demo instead polls the IMU timestamp;
+   `Receiver.snapshot()` also retries when `tick` changes during the copy.
 
-    const exe = b.addExecutable(.{
-        .name = "my_lite3_app",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{
-                    .name = "lite3_motion_sdk",
-                    .module = lite3_dep.module("lite3_motion_sdk"),
-                },
-            },
-        }),
-    });
-
-    b.installArtifact(exe);
-
-    // Important: Zig does not automatically install a dependency's runtime
-    // shared libraries just because a module is imported. This copies the
-    // target-specific DeepRobotics .so files into zig-out/lib.
-    b.installDirectory(.{
-        .source_dir = lite3_dep.namedLazyPath("runtime_libs"),
-        .install_dir = .lib,
-        .install_subdir = "",
-    });
-}
-```
-
-The `lite3_motion_sdk` module adds `$ORIGIN/../lib` as an ELF runpath. With the `installDirectory` call above, an installed executable in `zig-out/bin` can find the copied libraries in `zig-out/lib` without `LD_LIBRARY_PATH`.
-
-Example Zig code:
-
-```zig
-const std = @import("std");
-const sdk = @import("lite3_motion_sdk");
-
-pub fn main() void {
-    var cmd = std.mem.zeroes(sdk.RobotCmd);
-    _ = &cmd;
-
-    const sender = sdk.Sender_create();
-    defer sdk.Sender_destroy(sender);
-}
-```
-
-At runtime, the final executable still needs the matching DeepRobotics shared libraries. The recommended consumer build snippet above installs them into `zig-out/lib`; for custom deployment, copy the same `.so` files beside your executable's expected library directory or set `LD_LIBRARY_PATH` manually.
+The sizes and offsets are specific to the shipped vendor binaries. Re-check
+them if DeepRobotics publishes a new SDK build.
 
 ## 8 Run
 
-The default build copies the matching DeepRobotics SDK shared libraries into `zig-out/lib`, and the executables contain `$ORIGIN/../lib` runpath entries.
-
-Run the C demo through the build step:
+Run the demo through the build step:
 
 ```bash
-zig build run
+zig build run -Dtarget=x86_64-linux-gnu
 ```
 
-Or run installed artifacts directly:
+Or copy the installed `bin/` and `lib/` trees to the target:
 
 ```bash
-zig-out/bin/Lite_motion_demo
-zig-out/bin/Lite_motion_demo_zig
+scp -r zig-out <user>@<motion_host>:~/lite3-sdk
+ssh <user>@<motion_host> '~/lite3-sdk/bin/Lite_motion_demo'
 ```
 
-If you deploy files into a different layout, either keep the executable in a `bin/` directory with the `.so` files in sibling `lib/`, or set `LD_LIBRARY_PATH` manually.
+Keep the robot suspended for the first run. The demo takes control, moves the
+joints to a stand-up pose over a few seconds, holds it, then returns control.
 
-For cross-compiled `aarch64` artifacts, copy the executable and the matching `lib/*aarch64.so` files to the ARM host, then set `LD_LIBRARY_PATH` there.
+To use a different robot address:
 
-> The C demo keeps `Sender_sendCmd(send_cmd, &robot_joint_cmd);` commented out by default. The Zig demo currently sends commands when robot data updates. Do not run the Zig demo on a real robot until communication and command values are verified.
+```zig
+var sender: sdk.Sender = undefined;
+try sender.init("192.168.1.120", 43893);
+```
 
 ## 9 Communication check and troubleshooting
 
@@ -403,27 +317,29 @@ MotionSDK uses UDP:
 
 Recommended checks:
 
-1. Confirm your development host and the motion host are on the same network segment.
+1. Confirm your development host and the motion host are on the same network
+   segment.
 2. From the development host, ping the motion host.
 3. SSH into the motion host, then ping the development host static IP.
 4. If using a virtual machine, use bridged networking and a static IP.
-5. Confirm `~/jy_exe/conf/network.toml` points to the host where the SDK executable runs.
-6. Print IMU or joint data in the SDK to confirm state packets are being received. Some upstream demos also print `No data from the robot was received!!!!!!` when no robot data arrives.
-7. To check command sending, run only safe commands first. If the robot can reset to zero, SDK-to-robot command transmission is working.
+5. Confirm `~/jy_exe/conf/network.toml` points to the host where the demo runs.
+6. Run `zig-out/bin/lite3_loopback_test` on a Linux host to verify the bindings
+   without a robot.
+7. To check command sending, run only safe commands first.
 
 Packet capture examples on the motion host:
 
 ```bash
-# SDK running on the robot motion host
+# demo running on the robot motion host
 sudo tcpdump -x port 43897 -i lo
 
-# user account, SDK running on development host through Wi-Fi
+# user account, demo running on development host through Wi-Fi
 sudo tcpdump -x port 43897 -i p2p0
 
-# user account, SDK running on development host through Ethernet
+# user account, demo running on development host through Ethernet
 sudo tcpdump -x port 43897 -i eth1
 
-# firefly account, SDK running on development host
+# firefly account, demo running on development host
 sudo tcpdump -x port 43897 -i eth0
 ```
 
@@ -441,116 +357,169 @@ sudo ./stop.sh
 sudo ./restart.sh
 ```
 
-After communication and command values are verified, you can enable real command sending in `main.c` by uncommenting:
-
-```c
-Sender_sendCmd(send_cmd, &robot_joint_cmd);
-```
-
 ## 10 API quick reference
 
-### 10.1 Sender
-
-From `include/wrapped/sender.h`:
-
-```c
-SenderHandle Sender_create(void);
-SenderHandle Sender_createWithIpPort(const char *ip, uint16_t port);
-void Sender_destroy(SenderHandle handle);
-void Sender_robotStateInit(SenderHandle handle);
-void Sender_sendCmd(SenderHandle handle, const RobotCmd *robot_cmd);
-void Sender_controlGet(SenderHandle handle, uint32_t mode); // ROBOT or SDK
-```
-
-### 10.2 Receiver
-
-From `include/wrapped/receiver.h`:
-
-```c
-typedef void (*ReceiverCallback)(int instruction, void *user_data);
-
-ReceiverHandle *Receiver_create(void);
-void Receiver_destroy(ReceiverHandle *handle);
-void Receiver_startWork(ReceiverHandle *handle);
-void Receiver_registerCallback(
-    ReceiverHandle *handle,
-    ReceiverCallback callback,
-    void *user_data
-);
-RobotData *Receiver_getState(ReceiverHandle *handle);
-```
-
-The demos treat instruction `0x0906` as a robot-state update notification.
-
-### 10.3 Timer
-
-From `include/wrapped/dr_timer.h`:
-
-```c
-DRTimerHandle *DRTimer_create(void);
-void DRTimer_destroy(DRTimerHandle *timer);
-void DRTimer_init(DRTimerHandle *timer, int ms);
-bool DRTimer_interrupt(DRTimerHandle *timer);
-double DRTimer_getCurrentTime(DRTimerHandle *timer);
-double DRTimer_getIntervalTime(DRTimerHandle *timer, double start_time);
-```
-
-### 10.4 Robot data and command structures
-
-From `include/wrapped/robot_types.h`:
-
-- `RobotData` contains `tick`, `imu`, `joint_data`, and `contact_force`.
-- `RobotCmd` contains 12 `JointCmd` entries.
-- Leg order: `FL`, `FR`, `HL`, `HR`.
-- Joint order per leg: `HipX`, `HipY`, `Knee`.
-- `JointCmd` fields: `position`, `velocity`, `torque`, `kp`, `kd`.
-
-### 10.5 Motion example helpers
-
-From `include/motionexample.h`:
-
-```c
-void getInitData(LegData data, double time);
-void preStandUp(RobotCmd *cmd, double time, const RobotData *data_state);
-void standUp(RobotCmd *cmd, double time, const RobotData *data_state);
-```
-
-### 10.6 Zig usage
-
-Recommended import:
+Import the module:
 
 ```zig
 const sdk = @import("lite3_motion_sdk");
 ```
 
-Because `lite3_motion_sdk` translates `wrapped.h` and `motionexample.h` together, functions such as `preStandUp()` and `Sender_sendCmd()` share the same `RobotCmd` / `RobotData` types.
-
-Compatibility imports are still available:
+### 10.1 Sender
 
 ```zig
-const motion_sdk = @import("motion_sdk");
-const motionexample = @import("motionexample");
+var sender: sdk.Sender = undefined;
+try sender.init("192.168.1.120", 43893);
+defer sender.deinit();
+
+sender.sendCmd(&robot_cmd);          // 240-byte RobotCmd
+sender.robotStateInit();             // zero joints, acquire control (7 s)
+sender.allJointBackZero();           // 0x31010c05
+sender.controlGet(.robot);           // release control (2 s)
+sender.controlGet(.sdk);             // acquire control
 ```
 
-When using those two raw modules together, translated C types are duplicated across modules and pointer casts may be required.
+`robotStateInit()` blocks for about seven seconds, and `controlGet(.robot)`
+blocks for about two seconds, matching the official library.
+
+### 10.2 Receiver
+
+```zig
+var receiver: sdk.Receiver = undefined;
+receiver.init();                     // starts the thread, binds 0.0.0.0:43897
+
+const state_ptr = receiver.getState();   // vendor-owned pointer
+const copy = receiver.snapshot();        // retried copy, race-free when tick advances
+```
+
+There is no callback API: a `std::function` cannot be built without libstdc++
+internals. Poll the IMU timestamp or `tick` to detect state updates, as the demo
+does.
+
+### 10.3 Timer
+
+```zig
+var timer = try sdk.Timer.init(1);   // 1 ms, must be 1..999
+const start = timer.currentTime();
+
+while (true) {
+    timer.wait();                    // blocks until the next tick
+    const now = timer.intervalTime(start);
+    _ = now;
+}
+```
+
+### 10.4 Types
+
+- `RobotCmd` contains 12 `JointCmd` entries.
+- `JointCmd` fields: `position`, `velocity`, `torque`, `kp`, `kd`.
+- `RobotData` contains `tick`, `imu`, `joint_data`, `contact_force`.
+- Leg order: `FL`, `FR`, `HL`, `HR`.
+- Joint order per leg: `HipX`, `HipY`, `Knee`.
+- `ImuData.buffer_float`: angles, angular velocities, accelerations (9 floats).
+
+### 10.5 Motion helpers
+
+```zig
+sdk.getInitData(state.joint_data, time);
+sdk.preStandUp(&cmd, time, &state);
+sdk.standUp(&cmd, time, &state);
+sdk.cubicSpline(init_pos, init_vel, goal_pos, goal_vel,
+                run_time, cycle_time, total_time,
+                &pos, &next, &next2);
+```
 
 ## 11 Demo flow
 
 <img src="./img/demoFlowEN.png"/>
 
-The demos follow this sequence:
-
-1. Create `Sender`, `Receiver`, and `DRTimer` handles.
-2. Register a receiver callback to detect robot-state updates (`0x0906`).
-3. Start the receiver and initialize a 1 ms control timer.
-4. Call `Sender_robotStateInit()` to reset joints and acquire control.
-5. Record initial joint data with `getInitData()`.
+1. Construct `Receiver`; the vendor thread starts and binds `43897`.
+2. Construct `Sender` and connect it to the motion host.
+3. Start the 1 ms timer.
+4. Call `robotStateInit()` to reset joints and acquire control.
+5. Record the initial joint data with `getInitData()`.
 6. Generate commands with `preStandUp()` and `standUp()`.
-7. Send commands only after receiving fresh robot data.
-8. Return control with `Sender_controlGet(send_cmd, ROBOT)`.
+7. Send commands only after seeing a robot-state update.
+8. Return control with `controlGet(.robot)`.
 
-## 12 Other notes
+## 12 Use from another Zig package
 
-1. The Lite3 motion host is ARM/aarch64. Build with `-Dtarget=aarch64-linux-gnu` or `-Dplatform=aarch64` when running on the motion host.
-2. Wi-Fi latency and packet loss can affect high-frequency controllers. Prefer Ethernet for control experiments.
-3. The `lib/eigen3` directory is vendored third-party code; its upstream documentation is intentionally left unchanged.
+`build.zig.zon`:
+
+```zig
+.{
+    .name = .my_lite3_app,
+    .version = "0.1.0",
+    .fingerprint = 0x0000000000000000, // Replace with the value suggested by `zig build`.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lite3_motion_sdk = .{
+            .path = "../Lite3_MotionSDK_Zig",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
+```
+
+`build.zig`:
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const sdk_dep = b.dependency("lite3_motion_sdk", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "my_lite3_app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{
+                    .name = "lite3_motion_sdk",
+                    .module = sdk_dep.module("lite3_motion_sdk"),
+                },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+
+    // Install the matching official library next to the executable.
+    const suffix = switch (target.result.cpu.arch) {
+        .x86_64 => "x86_64",
+        .aarch64 => "aarch64",
+        else => @panic("unsupported target"),
+    };
+    const lib_name = b.fmt("libdeeprobotics_legged_sdk_{s}.so", .{suffix});
+    const install_lib = b.addInstallFile(
+        sdk_dep.path(b.fmt("lib/{s}", .{lib_name})),
+        b.fmt("lib/{s}", .{lib_name}),
+    );
+    b.getInstallStep().dependOn(&install_lib.step);
+}
+```
+
+The module already adds the `$ORIGIN/../lib` runpath. Keep the executable in
+`zig-out/bin` and the official `.so` in `zig-out/lib`.
+
+## 13 Other notes
+
+1. The Lite3 motion host is ARM/aarch64. Build with
+   `-Dtarget=aarch64-linux-gnu` for the robot.
+2. Wi-Fi latency and packet loss can affect high-frequency controllers. Prefer
+   Ethernet for control experiments.
+3. `src/vendor.zig` depends on the current vendor ABI (symbol names, object
+   sizes and offsets). A new DeepRobotics SDK release may require updating
+   those constants.
+4. Unlike the `pure-zig` branch, this version still needs the official `.so`
+   and its glibc/libstdc++ runtime.
+5. The `URDF` directory is an unused submodule kept for reference; it is not
+   required to build.
