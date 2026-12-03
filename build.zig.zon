@@ -2,7 +2,7 @@
     .name = .lite3_motion_sdk,
     .version = "0.1.0",
     .fingerprint = 0x7e05235782578bbc, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",
