@@ -33,7 +33,6 @@ extern fn _ZN6Sender7SendCmdER8RobotCmd(self: *anyopaque, cmd: *const types.Robo
 extern fn _ZN6Sender10ControlGetEj(self: *anyopaque, mode: u32) void;
 extern fn _ZN6Sender16AllJointBackZeroEv(self: *anyopaque) void;
 extern fn _ZN6Sender14RobotStateInitEv(self: *anyopaque) void;
-extern fn _ZN6Sender6SetCmdEjj(self: *anyopaque, code: u32, value: u32) void;
 
 extern fn _ZN8ReceiverC1Ev(self: *anyopaque) void;
 extern fn _ZN8Receiver8GetStateEv(self: *anyopaque) *const types.RobotData;
@@ -99,10 +98,6 @@ pub const Sender = struct {
 
     pub fn robotStateInit(self: *Sender) void {
         _ZN6Sender14RobotStateInitEv(&self.storage);
-    }
-
-    pub fn setCmd(self: *Sender, code: u32, value: u32) void {
-        _ZN6Sender6SetCmdEjj(&self.storage, code, value);
     }
 };
 
