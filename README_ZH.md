@@ -13,8 +13,8 @@ Zig，整个链路有四层、每种架构两个二进制 blob，并且依赖 li
 - 不再需要 `libdeeprobotics_legged_sdk_*.so`；
 - 不再需要 `libdeeprobotics_legged_wrapped_sdk_*.so`；
 - 没有 C/C++ 源码、没有 Eigen、没有 `translate-c`；
-- 不链接 libc：demo 是单个静态链接二进制；
-- 只有一个 Zig 模块，类型就是原生 Zig 类型。
+- demo 不链接 libc：单个静态链接二进制；
+- 只有一个 Zig 模块，类型是原生 Zig 类型；另提供可选的 C ABI 库。
 
 通信协议是从厂商二进制中逆向出来的（见[协议](#7-协议)），并非云深处官方实现。
 
@@ -29,7 +29,9 @@ Zig，整个链路有四层、每种架构两个二进制 blob，并且依赖 li
   原始系统调用，不链接 libc）。
 - 产物：
   - `zig-out/bin/Lite_motion_demo` —— 起立 demo；
-  - `zig-out/bin/lite3_loopback_test` —— 不需要机器人的传输层测试。
+  - `zig-out/bin/lite3_loopback_test` —— 不需要机器人的传输层测试；
+  - `zig-out/lib/liblite3_motion_sdk.a` —— 可选的 C ABI 库；
+  - `zig-out/include/` —— C ABI 库的头文件。
 - 单元测试在构建主机上运行：`zig build test`。
 - 上游 C++ SDK 及其头文件已不再包含在本仓库中。
 
@@ -72,10 +74,14 @@ T = kp * (pos_goal - pos_real) + kd * (vel_goal - vel_real) + torque_ff
 src/protocol.zig         通信类型、帧编解码、命令码
 src/sdk.zig              Sender、Receiver、Timer（Linux 原始系统调用）
 src/motion.zig           起立 demo 辅助函数的纯 Zig 移植
+src/c_api.zig            C ABI 导出（Sender_*、Receiver_*、UDPSocket_* 等）
 src/lite3_motion_sdk.zig 对外 Zig 模块
 src/main.zig             起立 demo
 src/loopback_test.zig    Linux 传输层测试，不需要机器人
 src/tests.zig            协议与运动学的主机单元测试
+include/lite3_motion_sdk.h C 伞形头文件（兼容旧 wrapper）
+include/wrapped/*.h      C ABI 声明
+tests/c_api_test.c       C ABI 测试程序
 build.zig                Zig 构建脚本
 build.zig.zon            Zig 包清单
 img/                     README 图片
@@ -93,7 +99,9 @@ URDF/                    机器人模型子模块（构建不需要）
 - 与运行环境匹配的 Linux 目标：
   - 开发 PC：通常是 `x86_64`；
   - Lite3 运动主机：`aarch64`。
-- 目标机不需要 SDK `.so`、不需要 C/C++ 工具链、不需要 libc。
+- 目标机不需要 SDK `.so`，也不需要 C/C++ 工具链。
+- 可选 C ABI 需要 C 编译器、libc 和 pthread。Zig demo 仍然不链接 libc；只有
+  `liblite3_motion_sdk.a` 使用 libc/pthread。
 
 ## 5 机器人网络配置
 
@@ -208,6 +216,34 @@ zig-out/bin/Lite_motion_demo
 
 ```bash
 zig build test --summary all
+```
+
+构建 C ABI 库、头文件和测试：
+
+```bash
+zig build c-test -Dtarget=x86_64-linux-gnu
+```
+
+安装产物：
+
+```text
+zig-out/lib/liblite3_motion_sdk.a
+zig-out/include/lite3_motion_sdk.h
+zig-out/include/wrapped/*.h
+zig-out/bin/lite3_c_api_test
+```
+
+在 Linux 主机上运行 C 测试：
+
+```bash
+zig-out/bin/lite3_c_api_test
+```
+
+从 C 链接：
+
+```bash
+cc -std=c11 -I zig-out/include -I zig-out/include/wrapped \
+   app.c zig-out/lib/liblite3_motion_sdk.a -lpthread -Wl,-z,noexecstack -o app
 ```
 
 构建传输层测试（在任意 Linux 主机上运行）：
@@ -481,7 +517,60 @@ pub fn build(b: *std.Build) void {
 
 没有运行时库需要复制，也不需要配置 runpath。
 
-## 13 其他说明
+## 13 C API
+
+C ABI 与旧的手写 wrapper 保持一致，但完全由 Zig 实现。产物是
+`liblite3_motion_sdk.a`，不涉及 C++ 源码或 wrapper `.so`。`include/` 下恢复了
+旧接口名：`Sender_create`、`Sender_sendCmd`、`Receiver_startWork`、
+`Receiver_getState`、`DRTimer_*`、`Command_*`、`UDPSocket_*`、`UDPServer_*`，
+以及 `preStandUp`、`standUp`、`getInitData`、`cubicSpline`、`swingToAngle`。
+
+```c
+#include "lite3_motion_sdk.h"
+
+int main(void) {
+    SenderHandle sender = Sender_create();
+    if (!sender) return 1;
+
+    RobotCmd command;
+    memset(&command, 0, sizeof command);
+    Sender_robotStateInit(sender);
+    Sender_sendCmd(sender, &command);
+    Sender_destroy(sender);
+    return 0;
+}
+```
+
+编译：
+
+```bash
+cc -std=c11 -I zig-out/include -I zig-out/include/wrapped \
+   main.c zig-out/lib/liblite3_motion_sdk.a -lpthread -Wl,-z,noexecstack -o main
+```
+
+C 库会链接 libc 和 pthread，因为 `Receiver` 和 `UDPSocket` 使用线程。Zig demo
+不使用，仍然是静态、无 libc 的二进制。
+
+C ABI 说明：
+
+- 句柄是不透明的 `void*`/结构体指针，由对应的 `*_destroy` 释放。
+- `Receiver_create` 会启动接收线程，与旧厂商 wrapper 一致；`Receiver_startWork`
+  是幂等的。
+- `Receiver_getState` 返回内部拷贝的指针，每次调用都会刷新，因此在下一次调用
+  前保持稳定。
+- `Receiver_registerCallback` 和 `UDPSocket` 回调都在接收线程上执行。
+- `Command_CreateWithParameters` 只保存调用者的指针，不拷贝，与旧 wrapper 一致；
+  缓冲区需要在 `Command_Destroy` 之前保持有效。
+- `DRTimer_interrupt` 阻塞到下一个 tick 并返回 `false`，与厂商定时器的正常行为
+  一致。
+- `kDegree2Radian` 在 `motionexample.h` 中是 `static const`，多个 C 文件包含该
+  头文件不会产生重复定义。
+- C API 支持数字 IPv4 或主机名（`getaddrinfo`）；纯 Zig 的 `Sender.init` 只接受
+  数字 IPv4 字符串。
+- Zig 目标文件没有 `.note.GNU-stack` 段。用非 Zig 编译器链接时加上
+  `-Wl,-z,noexecstack`，把栈标记为非可执行并消除链接器警告。
+
+## 14 其他说明
 
 1. Lite3 运动主机是 ARM/aarch64。给机器人构建时使用
    `-Dtarget=aarch64-linux-gnu`。

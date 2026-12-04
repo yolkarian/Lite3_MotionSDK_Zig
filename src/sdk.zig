@@ -23,7 +23,7 @@ pub const Error = error{
 
 pub const MessageCallback = *const fn (code: u32, user_data: ?*anyopaque) void;
 
-fn openUdpSocket() Error!linux.fd_t {
+pub fn openUdpSocket() Error!linux.fd_t {
     const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
     return switch (linux.errno(rc)) {
         .SUCCESS => @intCast(rc),
@@ -31,7 +31,7 @@ fn openUdpSocket() Error!linux.fd_t {
     };
 }
 
-fn parseIp4(text: []const u8) Error!linux.sockaddr.in {
+pub fn parseIp4(text: []const u8) Error!linux.sockaddr.in {
     var octets: [4]u8 = undefined;
     var parts = std.mem.splitScalar(u8, text, '.');
 
@@ -51,7 +51,7 @@ fn parseIp4(text: []const u8) Error!linux.sockaddr.in {
     };
 }
 
-fn makeAddress(ip: []const u8, port: u16) Error!linux.sockaddr.in {
+pub fn makeAddress(ip: []const u8, port: u16) Error!linux.sockaddr.in {
     var address = try parseIp4(ip);
     address.port = std.mem.nativeToBig(u16, port);
     return address;
@@ -79,14 +79,21 @@ fn seconds(nanoseconds: u64) f64 {
     return @as(f64, @floatFromInt(nanoseconds)) / @as(f64, std.time.ns_per_s);
 }
 
+pub fn currentSeconds() f64 {
+    return seconds(monotonicNs() catch unreachable);
+}
+
 pub const Sender = struct {
     fd: linux.fd_t,
     destination: linux.sockaddr.in,
 
-    pub fn init(ip: []const u8, port: u16) Error!Sender {
-        const destination = try makeAddress(ip, port);
+    pub fn initWithAddress(destination: linux.sockaddr.in) Error!Sender {
         const fd = try openUdpSocket();
         return .{ .fd = fd, .destination = destination };
+    }
+
+    pub fn init(ip: []const u8, port: u16) Error!Sender {
+        return initWithAddress(try makeAddress(ip, port));
     }
 
     pub fn initDefault() Error!Sender {

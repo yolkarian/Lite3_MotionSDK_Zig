@@ -35,3 +35,4 @@ pub const preStandUp = motion.preStandUp;
 pub const standUp = motion.standUp;
 pub const getInitData = motion.getInitData;
 pub const cubicSpline = motion.cubicSpline;
+pub const swingToAngle = motion.swingToAngle;

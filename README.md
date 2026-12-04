@@ -14,8 +14,8 @@ removes all of them:
 - no `libdeeprobotics_legged_sdk_*.so`;
 - no `libdeeprobotics_legged_wrapped_sdk_*.so`;
 - no C or C++ sources, no Eigen, no `translate-c`;
-- no libc: the demo is a single statically linked binary;
-- one Zig module with native Zig types.
+- no libc for the demo: it is a single statically linked binary;
+- one Zig module with native Zig types, plus an optional C ABI library.
 
 The wire protocol was recovered from the vendor libraries (see
 [Protocol](#7-protocol)). It is not an official DeepRobotics implementation.
@@ -32,7 +32,9 @@ The wire protocol was recovered from the vendor libraries (see
   binary makes raw syscalls and does not link libc).
 - Artifacts:
   - `zig-out/bin/Lite_motion_demo` — stand-up demo;
-  - `zig-out/bin/lite3_loopback_test` — transport test, no robot required.
+  - `zig-out/bin/lite3_loopback_test` — transport test, no robot required;
+  - `zig-out/lib/liblite3_motion_sdk.a` — optional C ABI library;
+  - `zig-out/include/` — C headers for the C ABI library.
 - Unit tests run on the build host with `zig build test`.
 - The upstream C++ SDK and its headers are no longer part of this repository.
 
@@ -78,10 +80,14 @@ Control parameter examples:
 src/protocol.zig         wire types, frame encode/decode, command codes
 src/sdk.zig              Sender, Receiver and Timer (Linux, raw syscalls)
 src/motion.zig           pure Zig port of the stand-up demo helpers
+src/c_api.zig            C ABI exports (Sender_*, Receiver_*, UDPSocket_*, ...)
 src/lite3_motion_sdk.zig public Zig module
 src/main.zig             stand-up demo
 src/loopback_test.zig    Linux transport test, no robot required
 src/tests.zig            host unit tests for protocol and motion math
+include/lite3_motion_sdk.h C umbrella header (compatible with the old wrapper)
+include/wrapped/*.h      C ABI declarations
+tests/c_api_test.c       C ABI test program
 build.zig                Zig build script
 build.zig.zon            Zig package manifest
 img/                     README images
@@ -99,7 +105,9 @@ URDF/                    robot model submodule (not required to build)
 - A Linux target matching where the binary runs:
   - development PC: usually `x86_64`;
   - Lite3 motion host: `aarch64`.
-- No SDK `.so` files, no C/C++ toolchain and no libc are required on the target.
+- No SDK `.so` files and no C/C++ toolchain are required on the target.
+- Optional C ABI: a C compiler, libc and pthread. The Zig demo remains
+  libc-free; only `liblite3_motion_sdk.a` uses libc/pthread.
 
 ## 5 Robot network setup
 
@@ -220,6 +228,34 @@ Run the host unit tests (these do not need a Linux target):
 
 ```bash
 zig build test --summary all
+```
+
+Build the C ABI library, headers and test:
+
+```bash
+zig build c-test -Dtarget=x86_64-linux-gnu
+```
+
+This installs:
+
+```text
+zig-out/lib/liblite3_motion_sdk.a
+zig-out/include/lite3_motion_sdk.h
+zig-out/include/wrapped/*.h
+zig-out/bin/lite3_c_api_test
+```
+
+Run the C test on a Linux host:
+
+```bash
+zig-out/bin/lite3_c_api_test
+```
+
+Link the library from C:
+
+```bash
+cc -std=c11 -I zig-out/include -I zig-out/include/wrapped \
+   app.c zig-out/lib/liblite3_motion_sdk.a -lpthread -Wl,-z,noexecstack -o app
 ```
 
 Build the transport test (run it on any Linux host):
@@ -499,7 +535,63 @@ pub fn build(b: *std.Build) void {
 
 There are no runtime libraries to copy and no runpath to configure.
 
-## 13 Other notes
+## 13 C API
+
+The C ABI mirrors the old hand-written wrapper and is implemented entirely in
+Zig. It is built as `liblite3_motion_sdk.a`; no C++ source or wrapper `.so` is
+involved. The restored headers under `include/` keep the old names:
+`Sender_create`, `Sender_sendCmd`, `Receiver_startWork`,
+`Receiver_getState`, `DRTimer_*`, `Command_*`, `UDPSocket_*`, `UDPServer_*`,
+`preStandUp`, `standUp`, `getInitData`, `cubicSpline`, `swingToAngle`.
+
+```c
+#include "lite3_motion_sdk.h"
+
+int main(void) {
+    SenderHandle sender = Sender_create();
+    if (!sender) return 1;
+
+    RobotCmd command;
+    memset(&command, 0, sizeof command);
+    Sender_robotStateInit(sender);
+    Sender_sendCmd(sender, &command);
+    Sender_destroy(sender);
+    return 0;
+}
+```
+
+Build it with:
+
+```bash
+cc -std=c11 -I zig-out/include -I zig-out/include/wrapped \
+   main.c zig-out/lib/liblite3_motion_sdk.a -lpthread -Wl,-z,noexecstack -o main
+```
+
+The C library links libc and pthread because `Receiver` and `UDPSocket` use
+threads. The Zig demo does not; it stays a libc-free static binary.
+
+C ABI notes:
+
+- Handles are opaque `void*`/struct pointers; destroy functions free them.
+- `Receiver_create` starts the receive thread, like the old vendor wrapper;
+  `Receiver_startWork` is idempotent.
+- `Receiver_getState` returns a pointer to an internal copy that is refreshed
+  on every call, so it is stable until the next call.
+- `Receiver_registerCallback` and the `UDPSocket` callbacks run on the receive
+  thread.
+- `Command_CreateWithParameters` keeps the caller's pointer, matching the old
+  wrapper. Keep the buffer alive until `Command_Destroy`.
+- `DRTimer_interrupt` blocks until the next tick and returns `false`, matching
+  the vendor timer's normal behavior.
+- `kDegree2Radian` is a `static const` in `motionexample.h`, so including the
+  header in several C files is safe.
+- The C API accepts numeric IPv4 or a hostname (`getaddrinfo`); the pure-Zig
+  `Sender.init` takes a numeric IPv4 string only.
+- Zig object files do not carry a `.note.GNU-stack` section. Add
+  `-Wl,-z,noexecstack` when linking with a non-Zig compiler to mark the stack
+  non-executable and silence the linker warning.
+
+## 14 Other notes
 
 1. The Lite3 motion host is ARM/aarch64. Build with
    `-Dtarget=aarch64-linux-gnu` for the robot.

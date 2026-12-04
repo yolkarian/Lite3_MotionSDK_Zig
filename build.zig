@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
 
     if (target.result.os.tag == .linux) {
         addDemo(b, target, optimize, sdk_module);
+        addCApi(b, target, optimize);
     } else {
         std.log.warn(
             "skipping Lite_motion_demo: {s} is not a Linux target (tests still work)",
@@ -31,6 +32,59 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run SDK unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn addCApi(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const c_api_module = b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const c_lib = b.addLibrary(.{
+        .name = "lite3_motion_sdk",
+        .root_module = c_api_module,
+        .linkage = .static,
+    });
+    const install_c_lib = b.addInstallArtifact(c_lib, .{});
+    const install_headers = b.addInstallDirectory(.{
+        .source_dir = b.path("include"),
+        .install_dir = .header,
+        .install_subdir = "",
+    });
+    b.getInstallStep().dependOn(&install_c_lib.step);
+    b.getInstallStep().dependOn(&install_headers.step);
+
+    const c_test = b.addExecutable(.{
+        .name = "lite3_c_api_test",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    c_test.root_module.addCSourceFiles(.{
+        .files = &.{"tests/c_api_test.c"},
+        .flags = &.{ "-std=c11", "-Wall", "-D_DEFAULT_SOURCE" },
+    });
+    c_test.root_module.addIncludePath(b.path("include"));
+    c_test.root_module.addIncludePath(b.path("include/wrapped"));
+    c_test.root_module.linkLibrary(c_lib);
+    c_test.root_module.linkSystemLibrary("pthread", .{});
+
+    const install_c_test = b.addInstallArtifact(c_test, .{});
+    const c_test_step = b.step("c-test", "Build the C API library, headers and test");
+    c_test_step.dependOn(&install_c_lib.step);
+    c_test_step.dependOn(&install_headers.step);
+    c_test_step.dependOn(&install_c_test.step);
+
+    const run_c_test = b.addRunArtifact(c_test);
+    const c_run_step = b.step("c-test-run", "Run the C API test on this Linux host");
+    c_run_step.dependOn(&run_c_test.step);
 }
 
 fn addDemo(
