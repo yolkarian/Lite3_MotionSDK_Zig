@@ -6,6 +6,8 @@
 const std = @import("std");
 const sdk = @import("lite3_motion_sdk");
 
+// Vendor compat: like `is_message_updated_` in the official `main.cpp`, set on
+// the first 0x0906 packet and never cleared, so it does not detect stale data.
 var is_message_updated = std.atomic.Value(bool).init(false);
 
 fn onMessageUpdate(code: u32, user_data: ?*anyopaque) void {

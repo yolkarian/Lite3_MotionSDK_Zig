@@ -75,6 +75,12 @@ pub const JointCmd = extern struct {
     kd: f32,
 };
 
+/// Lite3 joint position limits (rad) per leg, ordered HipX, HipY, Knee.
+/// Same values as DeepRobotics Lite3_rl_deploy `lite3_control_parameters.cpp`;
+/// HipX is symmetric, so all four legs share them.
+pub const joint_pos_lower = [3]f32{ -0.530, -3.500, 0.349 };
+pub const joint_pos_upper = [3]f32{ 0.530, 0.320, 2.800 };
+
 pub const RobotCmd = extern struct {
     joint_cmd: [12]JointCmd,
 
@@ -89,6 +95,23 @@ pub const RobotCmd = extern struct {
     }
     pub fn hrLeg(self: *RobotCmd) *[3]JointCmd {
         return self.joint_cmd[9..12];
+    }
+
+    /// Clips `position` into `joint_pos_lower`..`joint_pos_upper` for joints
+    /// with position gain (`kp != 0`). Joints with `kp == 0` (zero-torque,
+    /// damping, velocity or pure torque control), other fields and NaN targets
+    /// are left unchanged.
+    pub fn clipJointLimits(self: *RobotCmd) void {
+        for (&self.joint_cmd, 0..) |*joint, index| {
+            if (joint.kp == 0.0) continue;
+            const lower = joint_pos_lower[index % 3];
+            const upper = joint_pos_upper[index % 3];
+            if (joint.position < lower) {
+                joint.position = lower;
+            } else if (joint.position > upper) {
+                joint.position = upper;
+            }
+        }
     }
 };
 

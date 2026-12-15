@@ -24,9 +24,10 @@ void DRTimer_destroy(DRTimerHandle* timer);
 /// @param ms The interval of the timer in milliseconds.
 void DRTimer_init(DRTimerHandle* timer, int ms);
 
-/// @brief Handles timer interrupt events.
+/// @brief Blocks until the next timer tick.
 /// @param timer Pointer to the timer instance.
-/// @return True if an interrupt occurred, false otherwise.
+/// @return false after a tick; true if the timer was not initialized.
+///         Vendor compat: TimerInterrupt convention, loops `continue` on true.
 bool DRTimer_interrupt(DRTimerHandle* timer);
 
 /// @brief Calculates the current time relative to a given start time.

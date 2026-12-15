@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+// Vendor compat: Command_* and the EthCommand/CommandMessage types come from
+// the old wrapper; no other API in this SDK uses them.
 #define COMMAND_DATA_BUFFER_SIZE 1024
 
 typedef enum {

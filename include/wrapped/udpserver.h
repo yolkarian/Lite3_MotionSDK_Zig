@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+// Vendor compat: kept from the old wrapper (bind / broadcast only); nothing
+// else in this SDK uses it.
+
 // Opaque pointer to avoid naming conflict with C++ UDPServer class
 typedef struct UDPServerHandle UDPServerHandle ;
 

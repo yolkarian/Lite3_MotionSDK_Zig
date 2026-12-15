@@ -15,6 +15,9 @@ pub const ImuData = protocol.ImuData;
 pub const ContactForce = protocol.ContactForce;
 pub const RobotData = protocol.RobotData;
 
+pub const joint_pos_lower = protocol.joint_pos_lower;
+pub const joint_pos_upper = protocol.joint_pos_upper;
+
 pub const ControlMode = protocol.ControlMode;
 pub const CommandType = protocol.CommandType;
 

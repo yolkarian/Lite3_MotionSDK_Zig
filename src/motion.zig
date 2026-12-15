@@ -3,11 +3,14 @@
 
 const protocol = @import("protocol.zig");
 
+/// Vendor compat: the vendor demo's truncated pi, kept so poses match its numbers.
 pub const k_degree2_radian: f64 = 3.1415926 / 180.0;
 
 const Vec3 = [3]f64;
 pub const control_cycle: f64 = 0.001;
 
+// Vendor compat: module-level state as in `motionexample.cpp`; not thread-safe,
+// one motion sequence at a time.
 var goal_angle_fl: Vec3 = .{ 0, 0, 0 };
 var goal_angle_fr: Vec3 = .{ 0, 0, 0 };
 var goal_angle_hl: Vec3 = .{ 0, 0, 0 };
@@ -31,6 +34,7 @@ pub fn swingToAngle(
 ) void {
     var goal_angle: Vec3 = undefined;
     var goal_angle_next: Vec3 = undefined;
+    // Vendor compat: `goal_angle_next2` is computed but unused, as in `SwingToAngle`.
     var goal_angle_next2: Vec3 = undefined;
 
     for (0..3) |joint| {
@@ -57,6 +61,7 @@ pub fn swingToAngle(
             (goal_angle_next[joint] - goal_angle[joint]) / cycle_time,
         );
     }
+    // Vendor compat: every call zeroes the torque of all 12 joints, not just this leg.
     for (0..12) |joint| {
         cmd.joint_cmd[joint].torque = 0;
     }
@@ -75,7 +80,7 @@ pub fn preStandUp(
     time: f64,
     data_state: *const protocol.RobotData,
 ) void {
-    _ = data_state;
+    _ = data_state; // Vendor compat: parameter kept from the vendor signature, unused.
 
     const standup_time: f64 = 1.0;
     const angle = 0.0 * k_degree2_radian;
@@ -98,7 +103,7 @@ pub fn standUp(
     time: f64,
     data_state: *const protocol.RobotData,
 ) void {
-    _ = data_state;
+    _ = data_state; // Vendor compat: parameter kept from the vendor signature, unused.
 
     const standup_time: f64 = 1.5;
     const angle = 0.0 * k_degree2_radian;

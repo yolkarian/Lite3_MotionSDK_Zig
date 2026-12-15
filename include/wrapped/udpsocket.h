@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+// Vendor compat: generic socket API kept from the old wrapper; the SDK itself
+// does not use it.
+
 // Opaque pointer to UDPSocket implementation
 typedef struct UDPSocketHandle UDPSocketHandle;
 
@@ -15,10 +18,12 @@ typedef void (*UDPSocket_OnMessageReceived)(const char* message, const char* hos
 typedef void (*UDPSocket_OnRawMessageReceived)(const char* buffer, int length, const char* host, uint16_t port, void* user_data);
 typedef void (*UDPSocket_OnError)(int error_code, const char* error_message);
 
-// Create a UDP socket
+// Create a UDP socket. socket_id < 0 creates and owns a new socket;
+// socket_id >= 0 borrows that fd, which UDPSocket_Destroy leaves open.
+// use_connect is accepted for compatibility and has no effect.
 UDPSocketHandle* UDPSocket_Create(int socket_id, UDPSocket_OnError on_error, int use_connect);
 
-// Destroy a UDP socket
+// Destroy a UDP socket (closes the fd only if UDPSocket_Create created it)
 void UDPSocket_Destroy(UDPSocketHandle* socket);
 
 // Send data to a specific host and port (connectionless)
@@ -35,7 +40,8 @@ void UDPSocket_ConnectIP(UDPSocketHandle* socket, uint32_t ipv4, uint16_t port, 
 int UDPSocket_Send(UDPSocketHandle* socket, const char* bytes, size_t bytes_length);
 int UDPSocket_SendString(UDPSocketHandle* socket, const char* message);
 
-// Set callback for receiving messages
+// Set callback for receiving messages. Callbacks run on the receive thread;
+// when a setter returns, the previous callback is no longer running.
 void UDPSocket_SetOnMessageReceived(UDPSocketHandle* socket, UDPSocket_OnMessageReceived callback, void* user_data);
 
 // Set callback for receiving raw messages

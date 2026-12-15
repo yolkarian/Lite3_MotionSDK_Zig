@@ -38,7 +38,7 @@ The wire protocol was recovered from the vendor libraries (see
 - Artifacts:
   - `zig-out/bin/Lite_motion_demo` — stand-up demo;
   - `zig-out/bin/lite3_loopback_test` — transport test, no robot required;
-  - `zig-out/bin/lite3_hw_test` — staged hardware validation tool (`stage0`..`stage6`, `homing`);
+  - `zig-out/bin/lite3_hw_test` — staged hardware validation tool (`stage0`..`stage6`, `homing`, `single-joint`; `stage5` is the full four-leg stand cycle);
   - `zig-out/lib/liblite3_motion_sdk.a` — optional C ABI library;
   - `zig-out/include/` — C headers for the C ABI library.
 - Unit tests run on the build host with `zig build test`.
@@ -90,7 +90,7 @@ src/c_api.zig            C ABI exports (Sender_*, Receiver_*, UDPSocket_*, ...)
 src/lite3_motion_sdk.zig public Zig module
 src/main.zig             stand-up demo
 src/loopback_test.zig    Linux transport test, no robot required
-src/hw_test.zig          staged hardware validation tool (stage0..stage6, homing)
+src/hw_test.zig          staged hardware validation tool (stage0..stage6, homing, single-joint)
 src/tests.zig            host unit tests for protocol and motion math
 include/lite3_motion_sdk.h C umbrella header (compatible with the old wrapper)
 include/wrapped/*.h      C ABI declarations
@@ -422,7 +422,7 @@ const sdk = @import("lite3_motion_sdk");
 var sender = try sdk.Sender.init("192.168.1.120", 43893);
 defer sender.deinit();
 
-sender.sendCmd(&robot_cmd);                         // 0x111 + 240-byte payload
+sender.sendCmd(&robot_cmd);                         // 0x111 + 240-byte payload, positions clipped
 sender.robotStateInit();                            // zero joints, acquire control
 sender.allJointBackZero();                          // 0x31010c05
 sender.controlGet(.robot);                          // 0x113, release control
@@ -434,13 +434,30 @@ sender.setCmd(code, value);                         // arbitrary single-value co
 sends damping (`kd = 5.0` on all 12 joints) and blocks for about two seconds
 before releasing control. Both match the vendor library.
 
+`sendCmd()` (and the C `Sender_sendCmd`) clips `position` targets to the
+Lite3 joint limits `sdk.joint_pos_lower` / `sdk.joint_pos_upper` (HipX
+`[-0.530, 0.530]`, HipY `[-3.500, 0.320]`, Knee `[0.349, 2.800]` rad, from
+Lite3_rl_deploy) whenever `kp != 0`. Joints with `kp == 0` (zero-torque,
+damping, velocity or pure torque control), gains, velocity and torque are sent
+unchanged; the SDK does no other command checks. The `controlGet(.robot)`
+damping frame is sent unclipped, byte-identical to the vendor library.
+
+The clip is on by default and is a per-`Sender` setting, so the vendor-style
+calls stay unchanged:
+
+```zig
+sender.clip_joint_limits = false;                   // send position targets unchanged
+```
+
+From C: `Sender_setJointLimitClip(sender, false)`.
+
 ### 10.2 Receiver
 
 ```zig
 var receiver = try sdk.Receiver.init();             // bind 0.0.0.0:43897
 defer receiver.deinit();
 
-receiver.registerCallback(onUpdate, user_data);     // thread-safe before or after start()
+receiver.registerCallback(onUpdate, user_data);     // before or after start(), also inside a callback
 try receiver.start();
 
 const state = receiver.getState();                  // 336-byte copy, race-free
@@ -455,7 +472,14 @@ The callback runs on the receive thread and receives `0x0906`:
 fn onUpdate(code: u32, user_data: ?*anyopaque) void { ... }
 ```
 
+When `registerCallback` returns, the previous callback is not running and will
+not be called again, so its `user_data` can be freed.
+
 `getState()` returns a value, not a pointer. Re-read it every control tick.
+
+If the receive socket fails with an unrecoverable error, the receive thread
+logs `Lite3 receive thread stopped: <errno>` and exits; transient errors are
+retried. `RobotData.tick` stops advancing in that case.
 
 ### 10.3 Timer
 
@@ -605,9 +629,16 @@ C ABI notes:
   `Receiver_startWork` is idempotent.
 - `Receiver_getState` returns a pointer to internal state that is updated live
   whenever a `0x0906` packet arrives, so acquiring it once before the control
-  loop (as in the original `main.c`) works directly.
-- `Receiver_registerCallback` and the `UDPSocket` callbacks are synchronized
-  with the receive thread and execute on the receive thread.
+  loop (as in the original `main.c`) works directly. Reads through it can mix
+  two packets; `Receiver_copyState(handle, &out)` copies a consistent snapshot.
+- `Receiver_registerCallback` and the `UDPSocket` callback setters are
+  synchronized with the receive thread: callbacks run on the receive thread,
+  and when a setter returns, the previous callback is no longer running.
+- `Sender_setJointLimitClip(handle, enabled)` turns the `Sender_sendCmd`
+  joint-limit clip on (default) or off.
+- `UDPSocket_Create(fd, ...)` with `fd >= 0` borrows that socket;
+  `UDPSocket_Destroy` leaves it open. Sockets created with `fd < 0` are closed.
+  `use_connect` is accepted for compatibility and has no effect.
 - `Command_CreateWithParameters` keeps the caller's pointer, matching the old
   wrapper. Keep the buffer alive until `Command_Destroy`.
 - `DRTimer_interrupt` blocks until the next tick and returns `false` (or `true`

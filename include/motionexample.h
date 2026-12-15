@@ -7,6 +7,7 @@
 extern "C" {
 #endif
 
+// Vendor compat: the vendor demo's truncated pi.
 static const double kDegree2Radian = 3.1415926 / 180;
 
 

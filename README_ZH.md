@@ -35,7 +35,7 @@ Zig，整个链路有四层、每种架构两个二进制 blob，并且依赖 li
 - 产物：
   - `zig-out/bin/Lite_motion_demo` —— 起立 demo；
   - `zig-out/bin/lite3_loopback_test` —— 不需要机器人的传输层测试；
-  - `zig-out/bin/lite3_hw_test` —— 分级实机测试工具（`stage0`..`stage6`、`homing`）；
+  - `zig-out/bin/lite3_hw_test` —— 分级实机测试工具（`stage0`..`stage6`、`homing`、`single-joint`；`stage5` 为四腿完整站立循环）；
   - `zig-out/lib/liblite3_motion_sdk.a` —— 可选的 C ABI 库；
   - `zig-out/include/` —— C ABI 库的头文件。
 - 单元测试在构建主机上运行：`zig build test`。
@@ -84,7 +84,7 @@ src/c_api.zig            C ABI 导出（Sender_*、Receiver_*、UDPSocket_* 等�
 src/lite3_motion_sdk.zig 对外 Zig 模块
 src/main.zig             起立 demo
 src/loopback_test.zig    Linux 传输层测试，不需要机器人
-src/hw_test.zig          分级实机验证工具（stage0..stage6、homing）
+src/hw_test.zig          分级实机验证工具（stage0..stage6、homing、single-joint）
 src/tests.zig            协议与运动学的主机单元测试
 include/lite3_motion_sdk.h C 伞形头文件（兼容旧 wrapper）
 include/wrapped/*.h      C ABI 声明
@@ -402,7 +402,7 @@ const sdk = @import("lite3_motion_sdk");
 var sender = try sdk.Sender.init("192.168.1.120", 43893);
 defer sender.deinit();
 
-sender.sendCmd(&robot_cmd);                         // 0x111 + 240 字节 payload
+sender.sendCmd(&robot_cmd);                         // 0x111 + 240 字节 payload，位置会被限位 clip
 sender.robotStateInit();                            // 关节回零并获取控制权
 sender.allJointBackZero();                          // 0x31010c05
 sender.controlGet(.robot);                          // 0x113，交还控制权
@@ -413,13 +413,28 @@ sender.setCmd(code, value);                         // 任意单值命令
 `robotStateInit()` 会阻塞约 7 秒；`controlGet(.robot)` 会先下发阻尼保护
 （12 个关节 `kd = 5.0`）并阻塞约 2 秒后再交还控制权，与厂商库一致。
 
+`sendCmd()`（以及 C 接口 `Sender_sendCmd`）会对 `kp != 0` 的关节把 `position`
+目标 clip 到 Lite3 关节限位 `sdk.joint_pos_lower` / `sdk.joint_pos_upper`（HipX
+`[-0.530, 0.530]`、HipY `[-3.500, 0.320]`、Knee `[0.349, 2.800]` rad，取自
+Lite3_rl_deploy）。`kp == 0` 的关节（零力矩、纯阻尼、速度或纯力矩控制）以及增
+益、速度和力矩原样下发，SDK 不做其他命令检查。`controlGet(.robot)` 的阻尼帧
+不经过 clip，与厂商库逐字节一致。
+
+限位 clip 默认开启，是每个 `Sender` 自己的设置项，厂商风格的调用方式保持不变：
+
+```zig
+sender.clip_joint_limits = false;                   // 位置目标原样下发
+```
+
+C 接口：`Sender_setJointLimitClip(sender, false)`。
+
 ### 10.2 Receiver
 
 ```zig
 var receiver = try sdk.Receiver.init();             // 绑定 0.0.0.0:43897
 defer receiver.deinit();
 
-receiver.registerCallback(onUpdate, user_data);     // start() 前后注册均线程安全
+receiver.registerCallback(onUpdate, user_data);     // start() 前后、回调内部都可以注册
 try receiver.start();
 
 const state = receiver.getState();                  // 336 字节拷贝，无数据竞争
@@ -433,7 +448,14 @@ const state = receiver.getState();                  // 336 字节拷贝，无数
 fn onUpdate(code: u32, user_data: ?*anyopaque) void { ... }
 ```
 
+`registerCallback` 返回后，旧回调已不在执行，也不会再被调用，其 `user_data`
+可以安全释放。
+
 `getState()` 返回值而不是指针，每个控制周期都要重新读取。
+
+接收 socket 遇到不可恢复的错误时，接收线程会输出
+`Lite3 receive thread stopped: <errno>` 并退出；临时错误会重试。此时
+`RobotData.tick` 不再增长。
 
 ### 10.3 Timer
 
@@ -580,9 +602,15 @@ C ABI 说明：
 - `Receiver_create` 会启动接收线程，与旧厂商 wrapper 一致；`Receiver_startWork`
   是幂等的。
 - `Receiver_getState` 返回内部状态的指针，每次收到 `0x0906` 都会实时更新，
-  因此像原版 `main.c` 一样在循环前调用一次并持续解引用即可。
-- `Receiver_registerCallback` 和 `UDPSocket` 回调与接收线程同步，并在接收线程
-  上执行。
+  因此像原版 `main.c` 一样在循环前调用一次并持续解引用即可。通过该指针读取
+  可能混合两帧数据；需要一致快照时用 `Receiver_copyState(handle, &out)`。
+- `Receiver_registerCallback` 和 `UDPSocket` 回调设置函数与接收线程同步：回调在
+  接收线程上执行，设置函数返回后旧回调已不在执行。
+- `Sender_setJointLimitClip(handle, enabled)` 开启（默认）或关闭
+  `Sender_sendCmd` 的关节限位 clip。
+- `UDPSocket_Create(fd, ...)` 传入 `fd >= 0` 时只借用该 socket，
+  `UDPSocket_Destroy` 不会关闭它；传 `fd < 0` 时创建的 socket 会被关闭。
+  `use_connect` 仅为兼容保留，不起作用。
 - `Command_CreateWithParameters` 只保存调用者的指针，不拷贝，与旧 wrapper 一致；
   缓冲区需要在 `Command_Destroy` 之前保持有效。
 - `DRTimer_interrupt` 阻塞到下一个 tick 并返回 `false`（定时器未初始化时返回

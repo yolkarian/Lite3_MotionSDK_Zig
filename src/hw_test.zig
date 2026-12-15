@@ -8,11 +8,13 @@
 //!   stage2 | safe-zero-torque  [ARMED]     acquire SDK, zero torque 2 s, release
 //!   stage3 | safe-damping      [ARMED]     gentle kd ramp 0 -> 1.5 -> 0, release
 //!   stage4 | safe-hold-pose    [ARMED]     hold current pose q_init with soft kp
-//!   stage5 | single-joint      [SUSPENDED] cubicSpline nudge on one joint
+//!   homing | joint-back-zero   [ARMED]     send 0x31010c05, monitor ~7 s
+//!   stage5 | stand-cycle       [ARMED]     homing -> all four legs stand -> hold -> damping lie-down
+//!   single-joint               [SUSPENDED] cubicSpline nudge on one joint
 //!   stage6 | stand-up          [SUSPENDED or --dry-run] full stand-up sequence
 //!
-//! Stages 2-4 require `--arm`. Stages 5-6 require `--arm --suspended`
-//! (unless `--dry-run` is passed to stage6).
+//! Stages 2-5 and homing require `--arm`. single-joint and stage6 require
+//! `--arm --suspended` (unless `--dry-run` is passed to stage6).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -22,10 +24,10 @@ const protocol = sdk.protocol;
 const leg_names = [4][]const u8{ "FL", "FR", "HL", "HR" };
 const joint_names = [3][]const u8{ "HipX", "HipY", "Knee" };
 
-// Official Lite3 physical joint limits (rad) from DeepRobotics Lite3_rl_deploy
-// (`lite3_control_parameters.cpp` / `idle_state.hpp`, with +/-0.1 rad margin).
-const joint_pos_lower = [3]f32{ -0.530, -3.500, 0.349 };
-const joint_pos_upper = [3]f32{ 0.530, 0.320, 2.800 };
+// Lite3 joint limits come from the SDK (`protocol.joint_pos_lower/upper`).
+// Telemetry may exceed them by this margin, as in Lite3_rl_deploy `idle_state.hpp`.
+const joint_pos_lower = protocol.joint_pos_lower;
+const joint_pos_upper = protocol.joint_pos_upper;
 const joint_pos_margin: f32 = 0.10;
 
 var g_stop_requested = std.atomic.Value(bool).init(false);
@@ -124,15 +126,15 @@ fn printUsage() void {
         \\Options:
         \\  --ip <ipv4>                Robot IP (default: 192.168.1.120)
         \\  --port <u16>               Robot UDP port (default: 43893)
-        \\  --duration <sec>           Override duration for stages 0/2/3/4
-        \\  --arm                      Confirm sending commands to the robot (stages 2-6)
-        \\  --suspended                Confirm robot is suspended on a test stand (stages 5-6)
+        \\  --duration <sec>           Override duration for stages 0/2/3/4, homing monitor, stage5 hold
+        \\  --arm                      Confirm sending commands to the robot (stages 2-6, homing, single-joint)
+        \\  --suspended                Confirm robot is suspended on a test stand (single-joint, stage6)
         \\  --dry-run                  Stage 6 only: compute commands without sending UDP
         \\  --test-timeout             Stage 3 only: pause sending 1.5 s to verify onboard watchdog
-        \\  --leg <fl|fr|hl|hr>        Target leg for stage5 (default: fl)
-        \\  --joint <hipx|hipy|knee>   Target joint for stage5 (default: knee)
-        \\  --amp <rad>                Amplitude for stage5 (default: 0.15, max: 0.35)
-        \\  --kp <float>               Proportional gain for stage4/5 (max: 40)
+        \\  --leg <fl|fr|hl|hr>        Target leg for single-joint (default: fl)
+        \\  --joint <hipx|hipy|knee>   Target joint for single-joint (default: knee)
+        \\  --amp <rad>                Amplitude for single-joint (default: 0.15, max: 0.35, clipped to joint limits)
+        \\  --kp <float>               Proportional gain for stage4/single-joint (max: 40)
         \\
     , .{});
 }
@@ -206,17 +208,39 @@ fn parseArgs(args: std.process.Args) !?Config {
         }
     }
 
-    if (cfg.amp_rad < 0.0 or cfg.amp_rad > 0.35) {
+    if (!std.math.isFinite(cfg.amp_rad) or cfg.amp_rad < 0.0 or cfg.amp_rad > 0.35) {
         std.debug.print("SAFETY REJECT: --amp must be in [0.0, 0.35] rad (got {d:.3})\n", .{cfg.amp_rad});
         return error.SafetyLimit;
     }
     if (cfg.kp) |kp| {
-        if (kp < 0.0 or kp > 40.0) {
+        if (!std.math.isFinite(kp) or kp < 0.0 or kp > 40.0) {
             std.debug.print("SAFETY REJECT: --kp must be in [0.0, 40.0] (got {d:.1})\n", .{kp});
             return error.SafetyLimit;
         }
     }
+    if (cfg.duration_s) |duration| {
+        if (!std.math.isFinite(duration) or duration <= 0.0 or duration > 600.0) {
+            std.debug.print("SAFETY REJECT: --duration must be in (0, 600] s (got {d:.3})\n", .{duration});
+            return error.SafetyLimit;
+        }
+    }
+    if (cfg.dry_run and cfg.stage != .stage6) {
+        std.debug.print("--dry-run is only supported by stage6\n", .{});
+        return error.InvalidArgs;
+    }
+    if (cfg.test_timeout and cfg.stage != .stage3) {
+        std.debug.print("--test-timeout is only supported by stage3\n", .{});
+        return error.InvalidArgs;
+    }
     return cfg;
+}
+
+/// A stage stopped by Ctrl-C must not report PASS.
+fn failIfAborted() !void {
+    if (g_stop_requested.load(.acquire)) {
+        std.debug.print("ABORTED: stopped by signal before completion\n", .{});
+        return error.Aborted;
+    }
 }
 
 fn checkStateFinite(state: *const protocol.RobotData) !void {
@@ -472,6 +496,7 @@ fn runStage0(cfg: Config) !void {
         return error.UnexpectedRate;
     }
     if (tick_regresses != 0) return error.NonMonotonicTick;
+    try failIfAborted();
     std.debug.print("PASS stage0 (rx-passive)\n", .{});
 }
 
@@ -499,7 +524,7 @@ fn runStage1() !void {
         const now = monotonicNs();
         periods_us[i] = (now - prev) / 1000;
         prev = now;
-        _ = receiver.getState(); // exercise spinlock under live 1 kHz writes
+        _ = receiver.getState(); // exercise the state lock under live 1 kHz writes
     }
     const elapsed = timer.intervalTime(t0);
 
@@ -590,6 +615,7 @@ fn runStage2(cfg: Config) !void {
     std.debug.print("Sent {d} zero-torque frames (max |vel|={d:.3} rad/s, max |tor|={d:.3} Nm)\n", .{
         sent, max_vel, max_tor,
     });
+    try failIfAborted();
     std.debug.print("PASS stage2 (safe-zero-torque)\n", .{});
 }
 
@@ -667,6 +693,7 @@ fn runStage3(cfg: Config) !void {
     std.debug.print("Stage 3 telemetry peaks: max |vel|={d:.3} rad/s, max |tor|={d:.3} Nm\n", .{
         max_vel, max_tor,
     });
+    try failIfAborted();
     std.debug.print("PASS stage3 (safe-damping)\n", .{});
 }
 
@@ -753,6 +780,7 @@ fn runStage4(cfg: Config) !void {
     std.debug.print("Stage 4 summary: max |q_goal - q_real|={d:.4} rad, max |tor|={d:.3} Nm\n", .{
         max_err, max_tor,
     });
+    try failIfAborted();
     std.debug.print("PASS stage4 (safe-hold-pose)\n", .{});
 }
 
@@ -818,6 +846,7 @@ fn runHoming(cfg: Config) !void {
         std.debug.print("FAIL homing: {d} joint(s) still outside calibrated range.\n", .{remaining});
         return error.HomingIncomplete;
     }
+    try failIfAborted();
     std.debug.print("PASS homing (all 12 joints calibrated, max observed delta={d:.3} rad)\n", .{max_delta});
 }
 
@@ -1065,6 +1094,7 @@ fn runStandCycle(cfg: Config) !void {
     const final_state = receiver.getState();
     printRobotState(&final_state);
     if (tripped_early) return error.Aborted;
+    try failIfAborted();
     std.debug.print("PASS stage5 (stand-cycle)\n", .{});
 }
 
@@ -1074,7 +1104,7 @@ fn runStandCycle(cfg: Config) !void {
 fn runSingleJoint(cfg: Config) !void {
     if (!cfg.arm or !cfg.suspended) {
         std.debug.print(
-            "REFUSED: stage5 moves a joint on {s}:{d}. Robot MUST be suspended.\n" ++
+            "REFUSED: single-joint moves a joint on {s}:{d}. Robot MUST be suspended.\n" ++
                 "Pass BOTH --arm and --suspended to confirm.\n",
             .{ cfg.ip, cfg.port },
         );
@@ -1084,7 +1114,7 @@ fn runSingleJoint(cfg: Config) !void {
     const target_idx = cfg.leg * 3 + cfg.joint;
     const kp: f32 = cfg.kp orelse 25.0;
     std.debug.print(
-        "=== Stage 5: single-joint ({s} {s}, amp={d:.3} rad, kp={d:.1}, kd=0.7) ===\n",
+        "=== Single-joint ({s} {s}, amp={d:.3} rad, kp={d:.1}, kd=0.7) ===\n",
         .{ leg_names[cfg.leg], joint_names[cfg.joint], cfg.amp_rad, kp },
     );
 
@@ -1110,9 +1140,12 @@ fn runSingleJoint(cfg: Config) !void {
     };
 
     const q0: f64 = initial.joint_data.joint_data[target_idx].position;
-    // Move toward smaller magnitude (safer against mechanical stops, e.g. knee).
-    const dir: f64 = if (q0 > 0.0) -1.0 else 1.0;
-    const q1: f64 = q0 + dir * cfg.amp_rad;
+    const lower: f64 = joint_pos_lower[cfg.joint];
+    const upper: f64 = joint_pos_upper[cfg.joint];
+    // Move toward the farther joint limit, then clip the target into the limits.
+    const dir: f64 = if (upper - q0 >= q0 - lower) 1.0 else -1.0;
+    const q1: f64 = std.math.clamp(q0 + dir * cfg.amp_rad, lower, upper);
+    const amp = @abs(q1 - q0);
     std.debug.print("Target trajectory: {d:.3} -> {d:.3} -> {d:.3} rad over 2.0 s\n", .{ q0, q1, q0 });
 
     sender.controlGet(.sdk);
@@ -1168,15 +1201,16 @@ fn runSingleJoint(cfg: Config) !void {
     }
 
     std.debug.print(
-        "Stage 5 summary: commanded amp={d:.3} rad, observed excursion={d:.3} rad, max track err={d:.4} rad\n",
-        .{ cfg.amp_rad, observed_excursion, max_track_err },
+        "Single-joint summary: commanded amp={d:.3} rad, observed excursion={d:.3} rad, max track err={d:.4} rad\n",
+        .{ amp, observed_excursion, max_track_err },
     );
-    if (!g_stop_requested.load(.acquire) and observed_excursion < cfg.amp_rad * 0.25) {
+    if (!g_stop_requested.load(.acquire) and observed_excursion < amp * 0.25) {
         std.debug.print("WARN: joint barely moved ({d:.3} rad) — check motor power / SDK control mode\n", .{
             observed_excursion,
         });
     }
-    std.debug.print("PASS stage5 (single-joint)\n", .{});
+    try failIfAborted();
+    std.debug.print("PASS single-joint\n", .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,6 +1312,7 @@ fn runStage6(cfg: Config) !void {
     std.debug.print("Stage 6 completed ({d} ticks validated, elapsed {d:.3} s)\n", .{
         validated_cmds, timer.intervalTime(start_time),
     });
+    try failIfAborted();
     std.debug.print("PASS stage6 ({s})\n", .{if (cfg.dry_run) "dry-run" else "stand-up"});
 }
 

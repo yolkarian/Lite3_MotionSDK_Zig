@@ -3,10 +3,49 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const motion = @import("motion.zig");
+const sdk = @import("sdk.zig");
 
 test "wire struct sizes" {
     try std.testing.expectEqual(@as(usize, 240), @sizeOf(protocol.RobotCmd));
     try std.testing.expectEqual(@as(usize, 336), @sizeOf(protocol.RobotData));
+}
+
+test "clipJointLimits clips position targets only when kp != 0" {
+    var cmd = std.mem.zeroes(protocol.RobotCmd);
+    cmd.joint_cmd[0].position = 1.0; // FL HipX above upper, kp != 0
+    cmd.joint_cmd[0].kp = 30;
+    cmd.joint_cmd[2].kp = 30; // FL Knee at 0.0, below lower, kp != 0
+    cmd.joint_cmd[4].position = -4.0; // FR HipY below lower, kp != 0
+    cmd.joint_cmd[4].kp = 30;
+    cmd.joint_cmd[5].position = 1.2; // FR Knee inside, kp != 0
+    cmd.joint_cmd[5].kp = 30;
+    cmd.joint_cmd[8].position = std.math.nan(f32); // HL Knee NaN, kp != 0
+    cmd.joint_cmd[8].kp = 30;
+    // HR Knee (index 11) has kp == 0, position == 0.0 -> must stay 0.0 (zero-torque/damping).
+    cmd.joint_cmd[11].kd = 2.5;
+    cmd.clipJointLimits();
+
+    try std.testing.expectEqual(protocol.joint_pos_upper[0], cmd.joint_cmd[0].position);
+    try std.testing.expectEqual(@as(f32, 30), cmd.joint_cmd[0].kp);
+    try std.testing.expectEqual(protocol.joint_pos_lower[2], cmd.joint_cmd[2].position);
+    try std.testing.expectEqual(protocol.joint_pos_lower[1], cmd.joint_cmd[4].position);
+    try std.testing.expectEqual(@as(f32, 1.2), cmd.joint_cmd[5].position);
+    try std.testing.expect(std.math.isNan(cmd.joint_cmd[8].position));
+    try std.testing.expectEqual(@as(f32, 0.0), cmd.joint_cmd[11].position);
+    try std.testing.expectEqual(@as(f32, 2.5), cmd.joint_cmd[11].kd);
+}
+
+test "parseIp4 accepts only plain dotted-decimal" {
+    const address = try sdk.parseIp4("192.168.1.120");
+    try std.testing.expectEqual([4]u8{ 192, 168, 1, 120 }, @as([4]u8, @bitCast(address.addr)));
+
+    const invalid = [_][]const u8{
+        "+192.168.1.120", "1_92.168.1.120", "192.168.1",  "192.168.1.120.1",
+        "192..1.120",     "256.0.0.1",      "1234.0.0.1",
+    };
+    for (invalid) |text| {
+        try std.testing.expectError(error.InvalidAddress, sdk.parseIp4(text));
+    }
 }
 
 test "struct convenience accessors" {

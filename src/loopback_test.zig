@@ -16,6 +16,23 @@ fn onUpdate(code: u32, user_data: ?*anyopaque) void {
     _ = counter.fetchAdd(1, .monotonic);
 }
 
+var slow_started = std.atomic.Value(bool).init(false);
+var slow_finished = std.atomic.Value(bool).init(false);
+
+fn onSlowUpdate(_: u32, _: ?*anyopaque) void {
+    slow_started.store(true, .release);
+    sleepMs(200);
+    slow_finished.store(true, .release);
+}
+
+var self_unregister_calls = std.atomic.Value(usize).init(0);
+
+fn onSelfUnregister(_: u32, user_data: ?*anyopaque) void {
+    _ = self_unregister_calls.fetchAdd(1, .monotonic);
+    const receiver: *sdk.Receiver = @ptrCast(@alignCast(user_data.?));
+    receiver.registerCallback(null, null);
+}
+
 fn check(condition: bool, comptime message: []const u8) !void {
     if (!condition) {
         std.debug.print("FAIL: {s}\n", .{message});
@@ -94,7 +111,12 @@ fn testSender() !void {
     defer sender.deinit();
 
     var command = std.mem.zeroes(protocol.RobotCmd);
-    command.joint_cmd[0].position = 1.5;
+    command.joint_cmd[0].position = 1.5; // HipX above upper limit, kp != 0
+    command.joint_cmd[0].kp = 30;
+    command.joint_cmd[1].position = -1.0; // HipY inside limits, kp != 0
+    command.joint_cmd[1].kp = 30;
+    command.joint_cmd[2].kp = 30; // Knee at 0.0 below lower limit, kp != 0
+    command.joint_cmd[5].kd = 2.5; // Knee at 0.0 with kp == 0 (damping) -> stays 0.0
     command.joint_cmd[11].kp = 42;
 
     var buffer: [protocol.header_size + protocol.max_payload]u8 = undefined;
@@ -105,7 +127,21 @@ fn testSender() !void {
     try check(frame.code == protocol.cmd_send_cmd, "sendCmd code");
     try check(frame.kind == .multi_value, "sendCmd kind");
     try check(frame.arg == @sizeOf(protocol.RobotCmd), "sendCmd size");
-    try check(std.mem.eql(u8, frame.payload, std.mem.asBytes(&command)), "sendCmd payload");
+    try check(frame.payload.len == @sizeOf(protocol.RobotCmd), "sendCmd payload length");
+    var sent: protocol.RobotCmd = undefined;
+    @memcpy(std.mem.asBytes(&sent), frame.payload);
+    try check(sent.joint_cmd[0].position == protocol.joint_pos_upper[0], "sendCmd clips HipX to upper limit");
+    try check(sent.joint_cmd[1].position == -1.0, "sendCmd keeps in-range HipY");
+    try check(sent.joint_cmd[2].position == protocol.joint_pos_lower[2], "sendCmd clips Knee to lower limit");
+    try check(sent.joint_cmd[5].position == 0.0, "sendCmd leaves kp == 0 Knee unclipped");
+    try check(sent.joint_cmd[11].kp == 42, "sendCmd keeps gains");
+
+    sender.clip_joint_limits = false;
+    sender.sendCmd(&command);
+    const raw_packet = try receive(listener.fd, &buffer, 1000);
+    const raw_frame = protocol.decodeFrame(raw_packet) orelse return error.TestFailed;
+    try check(std.mem.eql(u8, raw_frame.payload, std.mem.asBytes(&command)), "sendCmd unclipped when clip_joint_limits = false");
+    sender.clip_joint_limits = true;
 
     sender.setCmd(0x1234, 0x5678);
     const value_packet = try receive(listener.fd, &buffer, 1000);
@@ -195,6 +231,22 @@ fn testReceiver() !void {
     try check(received.imu.angleRoll() == 1.25, "received imu");
     try check(received.joint_data.frLeg()[0].position == -0.5, "received joint");
     try check(received.contact_force.hlLeg()[1] == 12.5, "received force");
+
+    // Registration from another thread waits for the running callback.
+    receiver.registerCallback(onSlowUpdate, null);
+    try sendTo(sender_fd, loopbackAddress(port), frame);
+    waited_ms = 0;
+    while (!slow_started.load(.acquire) and waited_ms < 1000) : (waited_ms += 1) sleepMs(1);
+    try check(slow_started.load(.acquire), "slow callback started");
+    receiver.registerCallback(null, null);
+    try check(slow_finished.load(.acquire), "registerCallback waits for the running callback");
+
+    // Registration from inside a callback must not deadlock.
+    receiver.registerCallback(onSelfUnregister, &receiver);
+    try sendTo(sender_fd, loopbackAddress(port), frame);
+    try sendTo(sender_fd, loopbackAddress(port), frame);
+    sleepMs(100);
+    try check(self_unregister_calls.load(.acquire) == 1, "callback can unregister itself");
 
     std.debug.print("ok receiver\n", .{});
 }

@@ -50,16 +50,6 @@ fn errnoCode(rc: anytype) c_int {
     return @intCast(@backingInt(linux.errno(rc)));
 }
 
-fn spinLock(flag: *std.atomic.Value(u32)) void {
-    while (flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn spinUnlock(flag: *std.atomic.Value(u32)) void {
-    flag.store(0, .release);
-}
-
 fn resolveAddressZ(host: [*:0]const u8, port: u16) ?linux.sockaddr.in {
     if (sdk.parseIp4(std.mem.span(host))) |address| {
         var copy = address;
@@ -149,6 +139,7 @@ export fn Sender_controlGet(handle: ?*anyopaque, mode: u32) void {
     switch (mode) {
         1 => sender.sender.controlGet(.robot),
         2 => sender.sender.controlGet(.sdk),
+        // Vendor compat: `mode` stays a raw uint32 (`SDK`/`ROBOT` macros); other values are ignored.
         else => {},
     }
 }
@@ -171,32 +162,35 @@ export fn Sender_setCmd(handle: ?*anyopaque, code: u32, value: u32) void {
     sender.sender.setCmd(code, value);
 }
 
+/// Turns `Sender_sendCmd` joint-limit clipping on (default) or off.
+export fn Sender_setJointLimitClip(handle: ?*anyopaque, enabled: bool) void {
+    const raw = handle orelse return;
+    const sender: *CSender = @ptrCast(@alignCast(raw));
+    sender.sender.clip_joint_limits = enabled;
+}
+
 // ---------------------------------------------------------------------------
 // Receiver
 // ---------------------------------------------------------------------------
 
 const CReceiver = struct {
     receiver: sdk.Receiver,
-    /// Updated live on the receive thread whenever a 0x0906 packet arrives so
-    /// a C pointer returned once by `Receiver_getState()` keeps seeing fresh
-    /// robot data (matching the vendor C++ `Receiver::GetState()` pattern).
+    /// Vendor compat: updated live on the receive thread for every 0x0906
+    /// packet so a pointer taken once from `Receiver_getState()` keeps seeing
+    /// fresh data, as with the vendor `Receiver::GetState()` reference. Reads
+    /// through it can tear; `Receiver_copyState()` cannot.
     state: protocol.RobotData = std.mem.zeroes(protocol.RobotData),
-    cb_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Guarded by `receiver.callback_gate`, like the Zig-level callback.
     callback: ?ReceiverCallback = null,
     user_data: ?*anyopaque = null,
 };
 
+/// Runs on the receive thread with `receiver.callback_gate` held.
 fn receiverTrampoline(code: u32, user_data: ?*anyopaque) void {
     const raw = user_data orelse return;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
     receiver.state = receiver.receiver.getState();
-
-    spinLock(&receiver.cb_lock);
-    const callback = receiver.callback;
-    const cb_user_data = receiver.user_data;
-    spinUnlock(&receiver.cb_lock);
-
-    if (callback) |cb| cb(@intCast(code), cb_user_data);
+    if (receiver.callback) |cb| cb(@intCast(code), receiver.user_data);
 }
 
 export fn Receiver_create() ?*anyopaque {
@@ -221,6 +215,7 @@ export fn Receiver_destroy(handle: ?*anyopaque) void {
     release(receiver);
 }
 
+/// Vendor compat: `Receiver_create` already starts the thread, so this is a no-op.
 export fn Receiver_startWork(handle: ?*anyopaque) void {
     const raw = handle orelse return;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
@@ -234,8 +229,9 @@ export fn Receiver_registerCallback(
 ) void {
     const raw = handle orelse return;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
-    spinLock(&receiver.cb_lock);
-    defer spinUnlock(&receiver.cb_lock);
+    const gate = &receiver.receiver.callback_gate;
+    const taken = gate.lockUpdate();
+    defer gate.unlockUpdate(taken);
     receiver.callback = callback;
     receiver.user_data = user_data;
 }
@@ -244,6 +240,14 @@ export fn Receiver_getState(handle: ?*anyopaque) ?*protocol.RobotData {
     const raw = handle orelse return null;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
     return &receiver.state;
+}
+
+/// Copies a consistent snapshot of the newest robot state into `out`.
+export fn Receiver_copyState(handle: ?*anyopaque, out: ?*protocol.RobotData) void {
+    const raw = handle orelse return;
+    const destination = out orelse return;
+    const receiver: *CReceiver = @ptrCast(@alignCast(raw));
+    destination.* = receiver.receiver.getState();
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +278,8 @@ export fn DRTimer_init(handle: ?*anyopaque, interval_ms: c_int) void {
     timer.timer = sdk.Timer.init(@intCast(interval_ms)) catch null;
 }
 
+/// Vendor compat: `TimerInterrupt` convention — `false` after a tick, `true`
+/// means "no tick" (here: timer not initialized); callers `continue` on `true`.
 export fn DRTimer_interrupt(handle: ?*anyopaque) bool {
     const raw = handle orelse return true;
     const timer: *CTimer = @ptrCast(@alignCast(raw));
@@ -299,6 +305,8 @@ export fn DRTimer_getIntervalTime(handle: ?*anyopaque, start_time: f64) f64 {
 // ---------------------------------------------------------------------------
 // Command
 // ---------------------------------------------------------------------------
+// Vendor compat: plain data holders from the old wrapper; nothing in the SDK
+// uses them.
 
 const CCommand = struct {
     code: u32,
@@ -359,12 +367,15 @@ export fn Command_GetParameters(handle: ?*anyopaque) ?*anyopaque {
 // ---------------------------------------------------------------------------
 // UDPSocket
 // ---------------------------------------------------------------------------
+// Vendor compat: generic socket API from the old wrapper; the SDK itself does
+// not use it.
 
 const CUDPSocket = struct {
     fd: linux.fd_t,
-    connected: bool,
-    on_error: ?SocketOnError = null,
-    cb_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Only sockets created by `UDPSocket_Create(-1, ...)` are closed on destroy.
+    owns_fd: bool,
+    /// Guards the callbacks below against their execution.
+    gate: sdk.CallbackGate = .{},
     on_message: ?SocketOnMessage = null,
     on_raw: ?SocketOnRaw = null,
     message_user_data: ?*anyopaque = null,
@@ -374,6 +385,10 @@ const CUDPSocket = struct {
     /// Heap-resident receive buffer to keep the receive thread stack small.
     recv_buf: [65536]u8 = undefined,
 };
+
+fn logUdpReceiveStop(err: linux.E) void {
+    std.log.err("UDPSocket receive thread stopped: {s}", .{@tagName(err)});
+}
 
 fn udpReceiveLoop(socket: *CUDPSocket) void {
     while (socket.running.load(.acquire)) {
@@ -385,11 +400,10 @@ fn udpReceiveLoop(socket: *CUDPSocket) void {
         const poll_rc = linux.poll(&poll_fds, 1, 100);
         switch (linux.errno(poll_rc)) {
             .SUCCESS => {},
-            .INTR => continue,
-            else => return,
+            else => |err| if (sdk.isFatalSocketError(err)) return logUdpReceiveStop(err) else continue,
         }
         if (poll_rc == 0) continue;
-        if (poll_fds[0].revents & linux.POLL.NVAL != 0) return;
+        if (poll_fds[0].revents & linux.POLL.NVAL != 0) return logUdpReceiveStop(.BADF);
         if (poll_fds[0].revents & linux.POLL.IN == 0) {
             if (poll_fds[0].revents & (linux.POLL.ERR | linux.POLL.HUP) != 0) {
                 _ = sdk.clearSocketError(socket.fd);
@@ -397,51 +411,48 @@ fn udpReceiveLoop(socket: *CUDPSocket) void {
             continue;
         }
 
-        var source: linux.sockaddr = undefined;
-        var source_length: linux.socklen_t = @sizeOf(linux.sockaddr);
+        var source: linux.sockaddr.in = undefined;
+        var source_length: linux.socklen_t = @sizeOf(linux.sockaddr.in);
         const rc = linux.recvfrom(
             socket.fd,
             &socket.recv_buf,
             socket.recv_buf.len,
             0,
-            &source,
+            @ptrCast(&source),
             &source_length,
         );
         const received: usize = switch (linux.errno(rc)) {
             .SUCCESS => @intCast(rc),
-            .INTR, .AGAIN, .CONNREFUSED => continue,
-            else => return,
+            else => |err| if (sdk.isFatalSocketError(err)) return logUdpReceiveStop(err) else continue,
         };
 
         socket.recv_buf[@min(received, socket.recv_buf.len - 1)] = 0;
-        const address: *const linux.sockaddr.in = @ptrCast(@alignCast(&source));
         var host: [16]u8 = undefined;
-        const host_ptr = formatIp4(address.addr, &host);
-        const port = std.mem.bigToNative(u16, address.port);
+        const host_ptr = formatIp4(source.addr, &host);
+        const port = std.mem.bigToNative(u16, source.port);
 
-        spinLock(&socket.cb_lock);
-        const on_message = socket.on_message;
-        const message_user_data = socket.message_user_data;
-        const on_raw = socket.on_raw;
-        const raw_user_data = socket.raw_user_data;
-        spinUnlock(&socket.cb_lock);
-
-        if (on_message) |callback| {
-            callback(@ptrCast(&socket.recv_buf), host_ptr, port, message_user_data);
+        socket.gate.enter();
+        defer socket.gate.leave();
+        if (socket.on_message) |callback| {
+            callback(@ptrCast(&socket.recv_buf), host_ptr, port, socket.message_user_data);
         }
-        if (on_raw) |callback| {
-            callback(&socket.recv_buf, @intCast(received), host_ptr, port, raw_user_data);
+        if (socket.on_raw) |callback| {
+            callback(&socket.recv_buf, @intCast(received), host_ptr, port, socket.raw_user_data);
         }
     }
 }
 
+/// `socket_id >= 0` borrows an existing fd: it is never closed here.
+/// Vendor compat: `use_connect` is accepted but ignored; the receive loop
+/// always reports the real sender address, connected or not.
 export fn UDPSocket_Create(
     socket_id: c_int,
     on_error: ?SocketOnError,
     use_connect: c_int,
 ) ?*anyopaque {
-    const owned_fd = socket_id < 0;
-    const fd: linux.fd_t = if (!owned_fd)
+    _ = use_connect;
+    const owns_fd = socket_id < 0;
+    const fd: linux.fd_t = if (!owns_fd)
         @intCast(socket_id)
     else blk: {
         const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
@@ -453,16 +464,15 @@ export fn UDPSocket_Create(
     };
 
     const handle = alloc(CUDPSocket) orelse {
-        if (owned_fd) _ = linux.close(fd);
+        if (owns_fd) _ = linux.close(fd);
         return null;
     };
     handle.fd = fd;
-    handle.connected = use_connect != 0;
-    handle.on_error = on_error;
+    handle.owns_fd = owns_fd;
     handle.running.store(true, .release);
     handle.thread = std.Thread.spawn(.{}, udpReceiveLoop, .{handle}) catch {
         handle.running.store(false, .release);
-        if (owned_fd) _ = linux.close(fd);
+        if (owns_fd) _ = linux.close(fd);
         release(handle);
         return null;
     };
@@ -474,7 +484,7 @@ export fn UDPSocket_Destroy(handle: ?*anyopaque) void {
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
     socket.running.store(false, .release);
     if (socket.thread) |thread| thread.join();
-    _ = linux.close(socket.fd);
+    if (socket.owns_fd) _ = linux.close(socket.fd);
     release(socket);
 }
 
@@ -542,9 +552,7 @@ export fn UDPSocket_Connect(
     const rc = linux.connect(socket.fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in));
     if (linux.errno(rc) != .SUCCESS) {
         report(on_error, errnoCode(rc), "Connection failed to the host.");
-        return;
     }
-    socket.connected = true;
 }
 
 export fn UDPSocket_ConnectIP(
@@ -563,9 +571,7 @@ export fn UDPSocket_ConnectIP(
     const rc = linux.connect(socket.fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in));
     if (linux.errno(rc) != .SUCCESS) {
         report(on_error, errnoCode(rc), "Connection failed to the host.");
-        return;
     }
-    socket.connected = true;
 }
 
 fn socketSend(socket: *CUDPSocket, bytes: [*]const u8, bytes_length: usize) c_int {
@@ -600,8 +606,8 @@ export fn UDPSocket_SetOnMessageReceived(
 ) void {
     const raw = handle orelse return;
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
-    spinLock(&socket.cb_lock);
-    defer spinUnlock(&socket.cb_lock);
+    const taken = socket.gate.lockUpdate();
+    defer socket.gate.unlockUpdate(taken);
     socket.on_message = callback;
     socket.message_user_data = user_data;
 }
@@ -613,8 +619,8 @@ export fn UDPSocket_SetOnRawMessageReceived(
 ) void {
     const raw = handle orelse return;
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
-    spinLock(&socket.cb_lock);
-    defer spinUnlock(&socket.cb_lock);
+    const taken = socket.gate.lockUpdate();
+    defer socket.gate.unlockUpdate(taken);
     socket.on_raw = callback;
     socket.raw_user_data = user_data;
 }
@@ -622,6 +628,8 @@ export fn UDPSocket_SetOnRawMessageReceived(
 // ---------------------------------------------------------------------------
 // UDPServer
 // ---------------------------------------------------------------------------
+// Vendor compat: kept from the old wrapper (bind / broadcast only, no receive
+// path); the SDK itself does not use it.
 
 const CUDPServer = struct {
     fd: linux.fd_t,
@@ -777,7 +785,7 @@ export fn swingToAngle(
     command: ?*protocol.RobotCmd,
     data_state: ?*const protocol.RobotData,
 ) void {
-    _ = data_state;
+    _ = data_state; // Vendor compat: parameter kept from the vendor signature, unused.
     const init_a = initial_angle orelse return;
     const final_a = final_angle orelse return;
     const cmd = command orelse return;

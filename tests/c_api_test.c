@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,10 +93,18 @@ static void on_expected_error(int code, const char *message) {
 }
 
 struct ReceiverTestCtx {
+    ReceiverHandle *handle;
     RobotData *held_state;
     volatile int updates;
     volatile int saw_synthetic;
+    volatile int copy_ok;
 };
+
+static int is_synthetic_state(const RobotData *st) {
+    return st->tick == 99 && st->imu.timestamp == 123 &&
+           st->joint_data.joint_data[3].position == -0.5f &&
+           st->contact_force.leg_force[7] == 12.5;
+}
 
 static void on_receiver_update(int code, void *user_data) {
     struct ReceiverTestCtx *ctx = (struct ReceiverTestCtx *)user_data;
@@ -103,12 +112,10 @@ static void on_receiver_update(int code, void *user_data) {
     ctx->updates++;
     // Verify the held pointer updates live on the exact packet that arrived
     // (works deterministically even when a real robot is streaming on 43897).
-    const RobotData *st = ctx->held_state;
-    if (st->tick == 99 && st->imu.timestamp == 123 &&
-        st->joint_data.joint_data[3].position == -0.5f &&
-        st->contact_force.leg_force[7] == 12.5) {
-        ctx->saw_synthetic = 1;
-    }
+    if (is_synthetic_state(ctx->held_state)) ctx->saw_synthetic = 1;
+    RobotData copy;
+    Receiver_copyState(ctx->handle, &copy);
+    if (is_synthetic_state(&copy)) ctx->copy_ok = 1;
 }
 
 static volatile int raw_messages = 0;
@@ -140,7 +147,12 @@ static void test_sender(void) {
 
     RobotCmd command;
     memset(&command, 0, sizeof command);
-    command.joint_cmd[0].position = 1.5f;
+    command.joint_cmd[0].position = 1.5f;  // HipX above upper limit, kp != 0
+    command.joint_cmd[0].kp = 30.0f;
+    command.joint_cmd[1].position = -1.0f; // HipY inside limits, kp != 0
+    command.joint_cmd[1].kp = 30.0f;
+    command.joint_cmd[2].kp = 30.0f;       // Knee at 0.0 below lower limit, kp != 0
+    command.joint_cmd[5].kd = 2.5f;        // Knee at 0.0 with kp == 0 -> stays 0.0
     command.joint_cmd[11].kp = 42.0f;
 
     unsigned char buffer[2048];
@@ -150,7 +162,21 @@ static void test_sender(void) {
     check(read_u32_le(buffer) == 0x111, "sendCmd code");
     check(read_u32_le(buffer + 4) == sizeof(RobotCmd), "sendCmd size");
     check(buffer[8] == 1, "sendCmd type");
-    check(memcmp(buffer + 12, &command, sizeof command) == 0, "sendCmd payload");
+    RobotCmd sent;
+    memcpy(&sent, buffer + 12, sizeof sent);
+    check(sent.joint_cmd[0].position == 0.530f, "sendCmd clips HipX to upper limit");
+    check(sent.joint_cmd[1].position == -1.0f, "sendCmd keeps in-range HipY");
+    check(sent.joint_cmd[2].position == 0.349f, "sendCmd clips Knee to lower limit");
+    check(sent.joint_cmd[5].position == 0.0f, "sendCmd leaves kp == 0 Knee unclipped");
+    check(sent.joint_cmd[11].kp == 42.0f, "sendCmd keeps gains");
+
+    Sender_setJointLimitClip(sender, false);
+    Sender_sendCmd(sender, &command);
+    length = receive_timeout(listener, buffer, sizeof buffer, 1000);
+    check(length == 12 + (int)sizeof(RobotCmd) &&
+              memcmp(buffer + 12, &command, sizeof command) == 0,
+          "sendCmd unclipped after Sender_setJointLimitClip(false)");
+    Sender_setJointLimitClip(sender, true);
 
     Sender_controlGet(sender, SDK);
     length = receive_timeout(listener, buffer, sizeof buffer, 1000);
@@ -206,6 +232,7 @@ static void test_receiver(void) {
     // Acquire state pointer ONCE at startup (same pattern as original main.c).
     struct ReceiverTestCtx ctx;
     memset(&ctx, 0, sizeof ctx);
+    ctx.handle = receiver;
     ctx.held_state = Receiver_getState(receiver);
     check(ctx.held_state != NULL, "Receiver_getState at startup");
 
@@ -235,7 +262,7 @@ static void test_receiver(void) {
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(STATE_PORT);
 
-    for (int attempt = 0; attempt < 100 && !ctx.saw_synthetic; attempt++) {
+    for (int attempt = 0; attempt < 100 && !(ctx.saw_synthetic && ctx.copy_ok); attempt++) {
         sendto(sender, packet, sizeof packet, 0, (struct sockaddr *)&address,
                sizeof address);
         usleep(10000);
@@ -243,6 +270,7 @@ static void test_receiver(void) {
 
     check(ctx.updates > 0, "receiver callback");
     check(ctx.saw_synthetic, "held Receiver_getState pointer updated live");
+    check(ctx.copy_ok, "Receiver_copyState snapshot");
     check(ctx.held_state->tick != 0, "held pointer tick non-zero");
 
     Receiver_destroy(receiver);
@@ -347,6 +375,8 @@ static void test_udp_socket(void) {
     check(raw_messages > 0, "UDPSocket raw callback");
 
     UDPSocket_Destroy(receiver);
+    check(fcntl(fd, F_GETFD) != -1, "UDPSocket_Destroy leaves a borrowed fd open");
+    close(fd);
     close(sender_fd);
 
     // Trigger ICMP Port Unreachable (POLLERR) on a connected UDP socket and
