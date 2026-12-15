@@ -16,6 +16,11 @@ no C++ compiler and no wrapper source are needed.
 The sibling `pure-zig` branch goes one step further and removes the official
 `.so` too, by implementing the UDP protocol directly in Zig.
 
+> **Upstream status:** DeepRobotics now recommends
+> [rl_training](https://github.com/DeepRoboticsLab/rl_training) and
+> [Lite3_rl_deploy](https://github.com/DeepRoboticsLab/Lite3_rl_deploy).
+> This repository remains a Zig binding for the legacy MotionSDK.
+
 > **Safety notice:** Joint-level control can move the robot unexpectedly. Keep
 > the robot suspended on a test stand, keep people at least 5 m away, verify
 > communication first, and be ready to emergency-stop or stop `jy_exe` on the
@@ -86,7 +91,6 @@ lib/libdeeprobotics_legged_sdk_aarch64.so
 build.zig
 build.zig.zon
 img/                     README images
-URDF/                    robot model submodule (not required to build)
 ```
 
 ## 4 Requirements
@@ -280,8 +284,9 @@ Vendor quirks handled by the binding:
    built without libstdc++ internals. The demo instead polls the IMU timestamp;
    `Receiver.snapshot()` also retries when `tick` changes during the copy.
 
-The sizes and offsets are specific to the shipped vendor binaries. Re-check
-them if DeepRobotics publishes a new SDK build.
+The shipped x86_64 and aarch64 libraries are byte-identical to the current
+upstream `main` branch, so these ABI constants are current. Re-check them if
+DeepRobotics publishes a new SDK build.
 
 ## 8 Run
 
@@ -399,7 +404,7 @@ does.
 ### 10.3 Timer
 
 ```zig
-var timer = try sdk.Timer.init(1);   // 1 ms, must be 1..999
+var timer = try sdk.Timer.init(1);   // interval in ms (>= 1)
 const start = timer.currentTime();
 
 while (true) {
@@ -521,5 +526,7 @@ The module already adds the `$ORIGIN/../lib` runpath. Keep the executable in
    those constants.
 4. Unlike the `pure-zig` branch, this version still needs the official `.so`
    and its glibc/libstdc++ runtime.
-5. The `URDF` directory is an unused submodule kept for reference; it is not
-   required to build.
+5. The official `main.cpp` ships with `Sender::SendCmd` commented out. This
+   demo enables it after the first state packet so that the stand-up sequence
+   actually runs. Comment out the `sendCmd` call in `src/main.zig` to match the
+   official demo's compute-only default.

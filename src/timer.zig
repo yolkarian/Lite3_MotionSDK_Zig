@@ -1,4 +1,4 @@
-//! Monotonic 1 kHz pacing clock, equivalent to the vendor `DRTimer`.
+//! Monotonic pacing clock, equivalent to the vendor `DRTimer`.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -27,27 +27,33 @@ pub const Timer = struct {
     next_ns: u64,
 
     pub fn init(interval_ms: u32) Error!Timer {
-        if (interval_ms == 0 or interval_ms > 999) return error.InvalidInterval;
+        if (interval_ms == 0) return error.InvalidInterval;
         return .{
             .interval_ns = @as(u64, interval_ms) * std.time.ns_per_ms,
             .next_ns = try monotonicNs(),
         };
     }
 
-    /// Blocks until the next tick.
+    /// Blocks until the next tick. Missed intervals (for example during the
+    /// seven-second `robotStateInit()` call) are drained in one step, matching
+    /// Linux `timerfd` so the loop never bursts catch-up ticks.
     pub fn wait(self: *Timer) void {
-        self.next_ns += self.interval_ns;
+        const now = monotonicNs() catch return;
+        const next = self.next_ns + self.interval_ns;
+        if (now >= next) {
+            const missed = (now - self.next_ns) / self.interval_ns;
+            self.next_ns += missed * self.interval_ns;
+            return;
+        }
+        self.next_ns = next;
 
+        const target = linux.timespec{
+            .sec = @intCast(self.next_ns / std.time.ns_per_s),
+            .nsec = @intCast(self.next_ns % std.time.ns_per_s),
+        };
         while (true) {
-            const now = monotonicNs() catch return;
-            if (now >= self.next_ns) return;
-
-            const remaining = self.next_ns - now;
-            var request = linux.timespec{
-                .sec = @intCast(remaining / std.time.ns_per_s),
-                .nsec = @intCast(remaining % std.time.ns_per_s),
-            };
-            if (linux.errno(linux.nanosleep(&request, null)) == .INTR) continue;
+            const rc = linux.clock_nanosleep(.MONOTONIC, .{ .ABSTIME = true }, &target, null);
+            if (linux.errno(rc) == .INTR) continue;
             return;
         }
     }

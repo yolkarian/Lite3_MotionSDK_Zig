@@ -116,12 +116,15 @@ fn testSender() !void {
     std.debug.print("ok sender\n", .{});
 }
 
+// The vendor Receiver spawns a detached thread that writes into the object
+// until process exit, so it must not live on a stack frame that returns.
+var test_receiver: sdk.Receiver = undefined;
+
 fn testReceiver() !void {
     const sender = try bindLoopback();
     defer _ = linux.close(sender.fd);
 
-    var receiver: sdk.Receiver = undefined;
-    receiver.init();
+    test_receiver.init();
 
     var state = std.mem.zeroes(sdk.RobotData);
     state.tick = 99;
@@ -139,18 +142,22 @@ fn testReceiver() !void {
     @memcpy(packet[12..], std.mem.asBytes(&state));
 
     const target = address(.{ 127, 0, 0, 1 }, 43897);
-    var waited: usize = 0;
-    while (waited < 2000) : (waited += 20) {
+    var attempt: usize = 0;
+    while (attempt < 500) : (attempt += 1) {
         try sendTo(sender.fd, target, &packet);
-        sleepMs(20);
 
-        const received = receiver.snapshot();
-        if (received.tick == 99) {
-            try check(received.imu.timestamp == 123, "receiver imu");
-            try check(received.joint_data.joint_data[3].position == -0.5, "receiver joint");
-            try check(received.contact_force.leg_force[7] == 12.5, "receiver force");
-            std.debug.print("ok receiver\n", .{});
-            return;
+        var poll: usize = 0;
+        while (poll < 20) : (poll += 1) {
+            const received = test_receiver.snapshot();
+            if (received.tick == 99) {
+                try check(received.imu.timestamp == 123, "receiver imu");
+                try check(received.joint_data.joint_data[3].position == -0.5, "receiver joint");
+                try check(received.contact_force.leg_force[7] == 12.5, "receiver force");
+                std.debug.print("ok receiver\n", .{});
+                return;
+            }
+            var req = linux.timespec{ .sec = 0, .nsec = 200 * std.time.ns_per_us };
+            _ = linux.nanosleep(&req, null);
         }
     }
     return error.NoState;
@@ -165,7 +172,19 @@ fn testTimer() !void {
 
     const elapsed = timer.intervalTime(start);
     try check(elapsed >= 0.9 and elapsed <= 2.0, "timer 1 kHz pacing");
-    std.debug.print("ok timer ({d:.3}s for 1000 ticks)\n", .{elapsed});
+
+    var delayed = try sdk.Timer.init(1);
+    sleepMs(200);
+    const delayed_start = delayed.currentTime();
+    var delayed_ticks: usize = 0;
+    while (delayed_ticks < 200) : (delayed_ticks += 1) delayed.wait();
+    const delayed_elapsed = delayed.intervalTime(delayed_start);
+    try check(delayed_elapsed >= 0.18 and delayed_elapsed <= 0.5, "timer no catch-up burst");
+
+    std.debug.print(
+        "ok timer ({d:.3}s for 1000 ticks, {d:.3}s after 200ms stall)\n",
+        .{ elapsed, delayed_elapsed },
+    );
 }
 
 pub fn main() !void {

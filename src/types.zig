@@ -38,7 +38,7 @@ pub const RobotCmd = extern struct {
 
 /// Layout of `ImuData::buffer_float`:
 ///   0..3 angle_roll / angle_pitch / angle_yaw (degrees)
-///   3..6 angular_velocity_roll / pitch / yaw (degrees/s)
+///   3..6 angular_velocity_roll / pitch / yaw (rad/s on hardware; vendor header says deg/s)
 ///   6..9 acc_x / acc_y / acc_z (m/s^2)
 pub const ImuData = extern struct {
     timestamp: i32,

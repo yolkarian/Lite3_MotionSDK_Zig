@@ -14,6 +14,11 @@ Zig 侧通过 Itanium C++ ABI 的符号名直接调用厂商的 C++ 方法，不
 同一仓库的 `pure-zig` 分支更进一步，直接用 Zig 实现 UDP 协议，连官方 `.so`
 也不需要。
 
+> **上游状态：** 云深处现在推荐使用
+> [rl_training](https://github.com/DeepRoboticsLab/rl_training) 和
+> [Lite3_rl_deploy](https://github.com/DeepRoboticsLab/Lite3_rl_deploy)。
+> 本仓库仍然是旧版 MotionSDK 的 Zig 绑定。
+
 > **安全提示：** 关节级控制可能让机器人意外运动。首次运行请把机器人吊在测试
 > 架上，人员保持 5 m 以上距离，先确认通信正常，并随时准备急停或在机器人上
 > 停止 `jy_exe`。
@@ -79,7 +84,6 @@ lib/libdeeprobotics_legged_sdk_aarch64.so
 build.zig
 build.zig.zon
 img/                     README 图片
-URDF/                    机器人模型子模块（构建不需要）
 ```
 
 ## 4 环境要求
@@ -263,8 +267,8 @@ extern fn @"_ZN8Receiver8GetStateEv"(self: *anyopaque) *const RobotData;
    demo 改为轮询 IMU 时间戳；`Receiver.snapshot()` 在拷贝期间 `tick` 变化时
    会自动重试。
 
-这些大小和偏移只适用于随仓库发布的官方二进制。DeepRobotics 发布新 SDK 时需要
-重新核对。
+随仓库发布的 x86_64 和 aarch64 动态库与当前上游 `main` 分支的 SHA-256 完全
+一致，因此这些 ABI 常量仍然有效。DeepRobotics 发布新 SDK 时需要重新核对。
 
 ## 8 运行
 
@@ -379,7 +383,7 @@ const copy = receiver.snapshot();        // 重试拷贝，tick 变化时不会�
 ### 10.3 Timer
 
 ```zig
-var timer = try sdk.Timer.init(1);   // 1 ms，必须在 1..999
+var timer = try sdk.Timer.init(1);   // 周期单位 ms（>= 1）
 const start = timer.currentTime();
 
 while (true) {
@@ -499,4 +503,6 @@ pub fn build(b: *std.Build) void {
    发布新 SDK 时可能需要更新这些常量。
 4. 与 `pure-zig` 分支不同，本版本仍然需要官方 `.so` 及其 glibc/libstdc++
    运行时。
-5. `URDF` 目录是保留作参考的未使用子模块，构建不需要它。
+5. 官方 `main.cpp` 里的 `Sender::SendCmd` 默认是注释掉的。本 demo 在收到第一个
+   状态包后启用它，因此起立流程会真正执行。若要匹配官方 demo 的“只计算、不发
+   送”默认行为，请注释掉 `src/main.zig` 中的 `sendCmd` 调用。

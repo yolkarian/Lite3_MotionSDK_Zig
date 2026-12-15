@@ -40,14 +40,18 @@ pub fn main() !void {
         state = receiver.snapshot();
         if (state.tick != 0 or state.imu.timestamp != 0) state_seen = true;
 
-        switch (time_tick) {
-            0...999 => sdk.preStandUp(&robot_joint_cmd, now_time, &state),
-            1000 => sdk.getInitData(state.joint_data, now_time),
-            1001...10000 => sdk.standUp(&robot_joint_cmd, now_time, &state),
-            else => {
-                sender.controlGet(.robot);
-                break;
-            },
+        if (time_tick < 1000) {
+            sdk.preStandUp(&robot_joint_cmd, now_time, &state);
+        }
+        if (time_tick == 1000) {
+            sdk.getInitData(state.joint_data, now_time);
+        }
+        if (time_tick >= 1000) {
+            sdk.standUp(&robot_joint_cmd, now_time, &state);
+        }
+        if (time_tick >= 10000) {
+            sender.controlGet(.robot);
+            break;
         }
 
         // Only send after the robot has reported state at least once.
