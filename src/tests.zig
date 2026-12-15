@@ -9,6 +9,30 @@ test "wire struct sizes" {
     try std.testing.expectEqual(@as(usize, 336), @sizeOf(protocol.RobotData));
 }
 
+test "struct convenience accessors" {
+    var data = std.mem.zeroes(protocol.RobotData);
+    data.imu.buffer_float = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    try std.testing.expectEqual(@as(f32, 1), data.imu.angleRoll());
+    try std.testing.expectEqual(@as(f32, 2), data.imu.anglePitch());
+    try std.testing.expectEqual(@as(f32, 3), data.imu.angleYaw());
+    try std.testing.expectEqual(@as(f32, 4), data.imu.angularVelocityRoll());
+    try std.testing.expectEqual(@as(f32, 5), data.imu.angularVelocityPitch());
+    try std.testing.expectEqual(@as(f32, 6), data.imu.angularVelocityYaw());
+    try std.testing.expectEqual(@as(f32, 7), data.imu.accX());
+    try std.testing.expectEqual(@as(f32, 8), data.imu.accY());
+    try std.testing.expectEqual(@as(f32, 9), data.imu.accZ());
+
+    data.joint_data.joint_data[11].position = -1.5;
+    try std.testing.expectEqual(@as(f32, -1.5), data.joint_data.hrLeg()[2].position);
+
+    data.contact_force.leg_force[5] = 42.0;
+    try std.testing.expectEqual(@as(f64, 42.0), data.contact_force.frLeg()[2]);
+
+    var cmd = std.mem.zeroes(protocol.RobotCmd);
+    cmd.hlLeg()[1].kp = 60.0;
+    try std.testing.expectEqual(@as(f32, 60.0), cmd.joint_cmd[7].kp);
+}
+
 test "encode a RobotCmd frame" {
     var payload: [240]u8 = undefined;
     @memset(&payload, 0xab);

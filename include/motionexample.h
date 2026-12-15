@@ -1,3 +1,6 @@
+#ifndef MOTIONEXAMPLE_H_
+#define MOTIONEXAMPLE_H_
+
 #include "robot_types.h"
 
 #ifdef __cplusplus
@@ -61,3 +64,5 @@ void getInitData(LegData data, double time);
 #ifdef __cplusplus
 }
 #endif
+
+#endif // MOTIONEXAMPLE_H_

@@ -1,6 +1,10 @@
 #include "lite3_motion_sdk.h"
+// Double-include to verify header include guards.
+#include "motionexample.h"
+#include "wrapped.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,29 +77,57 @@ static int receive_timeout(int fd, unsigned char *buffer, size_t capacity,
 }
 
 static int socket_errors = 0;
+static int expected_error_code = 0;
+static int expected_error_hits = 0;
 
 static void on_socket_error(int code, const char *message) {
     fprintf(stderr, "socket error %d: %s\n", code, message);
     socket_errors++;
 }
 
-static volatile int receiver_updates = 0;
+static void on_expected_error(int code, const char *message) {
+    (void)message;
+    expected_error_code = code;
+    expected_error_hits++;
+}
+
+struct ReceiverTestCtx {
+    RobotData *held_state;
+    volatile int updates;
+    volatile int saw_synthetic;
+};
 
 static void on_receiver_update(int code, void *user_data) {
-    (void)user_data;
-    if (code == 0x0906) receiver_updates++;
+    struct ReceiverTestCtx *ctx = (struct ReceiverTestCtx *)user_data;
+    if (code != 0x0906 || ctx == NULL) return;
+    ctx->updates++;
+    // Verify the held pointer updates live on the exact packet that arrived
+    // (works deterministically even when a real robot is streaming on 43897).
+    const RobotData *st = ctx->held_state;
+    if (st->tick == 99 && st->imu.timestamp == 123 &&
+        st->joint_data.joint_data[3].position == -0.5f &&
+        st->contact_force.leg_force[7] == 12.5) {
+        ctx->saw_synthetic = 1;
+    }
 }
 
 static volatile int raw_messages = 0;
+static volatile int text_messages = 0;
 
-static void on_raw_message(const char *buffer, int length, const char *host,
-                           uint16_t port, void *user_data) {
-    (void)buffer;
-    (void)length;
+static void on_text_message(const char *message, const char *host,
+                            uint16_t port, void *user_data) {
     (void)host;
     (void)port;
     (void)user_data;
-    raw_messages++;
+    if (strcmp(message, "world") == 0) text_messages++;
+}
+
+static void on_raw_message(const char *buffer, int length, const char *host,
+                           uint16_t port, void *user_data) {
+    (void)host;
+    (void)port;
+    (void)user_data;
+    if (length == 5 && memcmp(buffer, "world", 5) == 0) raw_messages++;
 }
 
 static void test_sender(void) {
@@ -120,11 +152,11 @@ static void test_sender(void) {
     check(buffer[8] == 1, "sendCmd type");
     check(memcmp(buffer + 12, &command, sizeof command) == 0, "sendCmd payload");
 
-    Sender_controlGet(sender, 2);
+    Sender_controlGet(sender, SDK);
     length = receive_timeout(listener, buffer, sizeof buffer, 1000);
-    check(length == 12, "controlGet length");
-    check(read_u32_le(buffer) == 0x114, "controlGet code");
-    check(buffer[8] == 0, "controlGet type");
+    check(length == 12, "controlGet SDK length");
+    check(read_u32_le(buffer) == 0x114, "controlGet SDK code");
+    check(buffer[8] == 0, "controlGet SDK type");
 
     Sender_allJointBackZero(sender);
     length = receive_timeout(listener, buffer, sizeof buffer, 1000);
@@ -139,6 +171,29 @@ static void test_sender(void) {
     check(read_u32_le(buffer + 4) == 7, "setCmd value");
     check(buffer[8] == 0, "setCmd type");
 
+    // Verify controlGet(ROBOT) sends damping (kd = 5.0) before 0x113.
+    Sender_controlGet(sender, ROBOT);
+    length = receive_timeout(listener, buffer, sizeof buffer, 1000);
+    check(length == 12 + (int)sizeof(RobotCmd), "controlGet ROBOT damp length");
+    check(read_u32_le(buffer) == 0x111, "controlGet ROBOT damp code");
+    RobotCmd damp;
+    memcpy(&damp, buffer + 12, sizeof damp);
+    int damp_ok = 1;
+    for (int i = 0; i < 12; i++) {
+        if (damp.joint_cmd[i].position != 0.0f ||
+            damp.joint_cmd[i].velocity != 0.0f ||
+            damp.joint_cmd[i].torque != 0.0f ||
+            damp.joint_cmd[i].kp != 0.0f || damp.joint_cmd[i].kd != 5.0f) {
+            damp_ok = 0;
+        }
+    }
+    check(damp_ok, "controlGet ROBOT kd == 5.0 damping");
+
+    length = receive_timeout(listener, buffer, sizeof buffer, 1000);
+    check(length == 12, "controlGet ROBOT release length");
+    check(read_u32_le(buffer) == 0x113, "controlGet ROBOT release code");
+    check(buffer[8] == 0, "controlGet ROBOT release type");
+
     Sender_destroy(sender);
     close(listener);
     printf("ok sender\n");
@@ -147,7 +202,14 @@ static void test_sender(void) {
 static void test_receiver(void) {
     ReceiverHandle *receiver = Receiver_create();
     check(receiver != NULL, "Receiver_create");
-    Receiver_registerCallback(receiver, on_receiver_update, NULL);
+
+    // Acquire state pointer ONCE at startup (same pattern as original main.c).
+    struct ReceiverTestCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.held_state = Receiver_getState(receiver);
+    check(ctx.held_state != NULL, "Receiver_getState at startup");
+
+    Receiver_registerCallback(receiver, on_receiver_update, &ctx);
     Receiver_startWork(receiver);
 
     int sender = socket(AF_INET, SOCK_DGRAM, 0);
@@ -173,21 +235,15 @@ static void test_receiver(void) {
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(STATE_PORT);
 
-    for (int attempt = 0; attempt < 100 && receiver_updates == 0; attempt++) {
+    for (int attempt = 0; attempt < 100 && !ctx.saw_synthetic; attempt++) {
         sendto(sender, packet, sizeof packet, 0, (struct sockaddr *)&address,
                sizeof address);
-        usleep(20000);
+        usleep(10000);
     }
 
-    check(receiver_updates > 0, "receiver callback");
-    RobotData *received = Receiver_getState(receiver);
-    check(received != NULL, "Receiver_getState");
-    if (received != NULL) {
-        check(received->tick == 99, "state tick");
-        check(received->imu.timestamp == 123, "state imu");
-        check(received->joint_data.joint_data[3].position == -0.5f, "state joint");
-        check(received->contact_force.leg_force[7] == 12.5, "state force");
-    }
+    check(ctx.updates > 0, "receiver callback");
+    check(ctx.saw_synthetic, "held Receiver_getState pointer updated live");
+    check(ctx.held_state->tick != 0, "held pointer tick non-zero");
 
     Receiver_destroy(receiver);
     close(sender);
@@ -195,19 +251,40 @@ static void test_receiver(void) {
 }
 
 static void test_timer(void) {
+    DRTimerHandle *uninit = DRTimer_create();
+    check(DRTimer_interrupt(uninit) == true, "uninitialized timer returns true");
+    DRTimer_destroy(uninit);
+
     DRTimerHandle *timer = DRTimer_create();
     check(timer != NULL, "DRTimer_create");
     DRTimer_init(timer, 1);
 
     double start = DRTimer_getCurrentTime(timer);
     for (int tick = 0; tick < 1000; tick++) {
-        (void)DRTimer_interrupt(timer);
+        check(DRTimer_interrupt(timer) == false, "DRTimer_interrupt false");
     }
     double elapsed = DRTimer_getIntervalTime(timer, start);
     check(elapsed >= 0.9 && elapsed <= 2.0, "timer 1 kHz pacing");
-    printf("ok timer (%.3f s for 1000 ticks)\n", elapsed);
 
+    // Verify missed ticks after a 200 ms blocking call do not burst.
+    DRTimerHandle *delayed = DRTimer_create();
+    DRTimer_init(delayed, 1);
+    usleep(200000);
+    double delayed_start = DRTimer_getCurrentTime(delayed);
+    for (int tick = 0; tick < 200; tick++) {
+        (void)DRTimer_interrupt(delayed);
+    }
+    double delayed_elapsed = DRTimer_getIntervalTime(delayed, delayed_start);
+    check(delayed_elapsed >= 0.18 && delayed_elapsed <= 0.5,
+          "DRTimer no catch-up burst");
+    DRTimer_destroy(delayed);
+
+    // Intervals >= 1000 ms must also initialize cleanly.
+    DRTimer_init(timer, 1000);
     DRTimer_destroy(timer);
+
+    printf("ok timer (%.3f s for 1000 ticks, %.3f s after 200ms stall)\n",
+           elapsed, delayed_elapsed);
 }
 
 static void test_command(void) {
@@ -250,6 +327,7 @@ static void test_udp_socket(void) {
     check(fd >= 0, "udp socket bound fd");
     UDPSocketHandle *receiver = UDPSocket_Create(fd, on_socket_error, 0);
     check(receiver != NULL, "UDPSocket_Create bound");
+    UDPSocket_SetOnMessageReceived(receiver, on_text_message, NULL);
     UDPSocket_SetOnRawMessageReceived(receiver, on_raw_message, NULL);
 
     int sender_fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -259,15 +337,30 @@ static void test_udp_socket(void) {
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(bound_port);
 
-    for (int attempt = 0; attempt < 100 && raw_messages == 0; attempt++) {
+    for (int attempt = 0; attempt < 100 && (raw_messages == 0 || text_messages == 0);
+         attempt++) {
         sendto(sender_fd, "world", 5, 0, (struct sockaddr *)&address,
                sizeof address);
         usleep(20000);
     }
+    check(text_messages > 0, "UDPSocket text callback");
     check(raw_messages > 0, "UDPSocket raw callback");
 
     UDPSocket_Destroy(receiver);
     close(sender_fd);
+
+    // Trigger ICMP Port Unreachable (POLLERR) on a connected UDP socket and
+    // verify the receive loop clears SO_ERROR and exits cleanly on destroy.
+    uint16_t closed_port = 0;
+    int temp_fd = bind_loopback(&closed_port);
+    close(temp_fd);
+    UDPSocketHandle *conn = UDPSocket_Create(-1, on_socket_error, 1);
+    check(conn != NULL, "UDPSocket_Create connected");
+    UDPSocket_Connect(conn, "127.0.0.1", closed_port, on_socket_error);
+    (void)UDPSocket_Send(conn, "ping", 4);
+    usleep(50000);
+    UDPSocket_Destroy(conn);
+
     printf("ok udp socket\n");
 }
 
@@ -276,6 +369,31 @@ static void test_udp_server(void) {
     check(server != NULL, "UDPServer_create");
     UDPServer_bind_port(server, 0, on_socket_error);
     UDPServer_set_broadcast(server, on_socket_error);
+
+    expected_error_hits = 0;
+    expected_error_code = 0;
+    UDPServer_bind(NULL, "127.0.0.1", 0, on_expected_error);
+    check(expected_error_hits == 1 && expected_error_code == EINVAL,
+          "UDPServer_bind NULL server EINVAL");
+
+    expected_error_hits = 0;
+    expected_error_code = 0;
+    UDPServer_bind(server, NULL, 0, on_expected_error);
+    check(expected_error_hits == 1 && expected_error_code == EINVAL,
+          "UDPServer_bind NULL ipv4 EINVAL");
+
+    expected_error_hits = 0;
+    expected_error_code = 0;
+    UDPServer_bind_port(server, -1, on_expected_error);
+    check(expected_error_hits == 1 && expected_error_code == EINVAL,
+          "UDPServer_bind_port invalid port EINVAL");
+
+    expected_error_hits = 0;
+    expected_error_code = 0;
+    UDPServer_set_broadcast(NULL, on_expected_error);
+    check(expected_error_hits == 1 && expected_error_code == EINVAL,
+          "UDPServer_set_broadcast NULL server EINVAL");
+
     UDPServer_destroy(server);
     printf("ok udp server\n");
 }
@@ -286,13 +404,18 @@ static void test_motion(void) {
     RobotData state;
     memset(&state, 0, sizeof state);
     state.imu.timestamp = 1;
+    // Non-zero joint positions verify pass-by-value LegData ABI across C -> Zig.
+    state.joint_data.fl_leg[1].position = 1.25f;
+    state.joint_data.hr_leg[2].position = -2.5f;
 
     getInitData(state.joint_data, 0.0);
     preStandUp(&command, 0.0, &state);
     check(command.joint_cmd[0].kp == 60.0f, "preStandUp kp");
     check(command.joint_cmd[0].kd == 0.7f, "preStandUp kd");
-    check(near_value(command.joint_cmd[0].position, 0.0, 1e-6),
-          "preStandUp start position");
+    check(near_value(command.fl_leg[1].position, 1.25, 1e-6),
+          "preStandUp fl_leg[1] start position");
+    check(near_value(command.hr_leg[2].position, -2.5, 1e-6),
+          "preStandUp hr_leg[2] start position");
 
     standUp(&command, 10.0, &state);
     check(command.joint_cmd[0].kp == 80.0f, "standUp kp");
@@ -304,11 +427,11 @@ static void test_motion(void) {
     cubicSpline(0, 0, 1, 0, 1.0, 0.001, 1.0, &position, &next, &next2);
     check(near_value(position, 1.0, 1e-9), "cubicSpline endpoint");
 
-    double initial[3] = {0, 0, 0};
-    double final[3] = {0.1, 0.2, 0.3};
+    double initial[3] = {0.1, 0.2, 0.3};
+    double final[3] = {0.4, 0.5, 0.6};
     swingToAngle(initial, final, 1.0, 0.0, 0.001, 0, &command, &state);
     check(command.joint_cmd[0].kp == 60.0f, "swingToAngle kp");
-    check(near_value(command.joint_cmd[0].position, 0.0, 1e-6),
+    check(near_value(command.joint_cmd[0].position, 0.1, 1e-6),
           "swingToAngle start position");
 
     printf("ok motion\n");

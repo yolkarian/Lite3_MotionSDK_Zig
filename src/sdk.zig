@@ -6,7 +6,7 @@
 //! The behaviour mirrors the original vendor library:
 //!   * `Sender` sends UDP frames to 192.168.1.120:43893 by default.
 //!   * `Receiver` binds 0.0.0.0:43897 and keeps the newest `RobotData`.
-//!   * `Timer` provides a monotonic 1 kHz pacing clock.
+//!   * `Timer` provides a monotonic pacing clock without catch-up bursts.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -17,6 +17,7 @@ pub const Error = error{
     InvalidInterval,
     SocketCreateFailed,
     BindFailed,
+    GetsocknameFailed,
     ThreadSpawnFailed,
     ClockFailed,
 };
@@ -29,6 +30,19 @@ pub fn openUdpSocket() Error!linux.fd_t {
         .SUCCESS => @intCast(rc),
         else => error.SocketCreateFailed,
     };
+}
+
+pub fn clearSocketError(fd: linux.fd_t) i32 {
+    var err_val: i32 = 0;
+    var err_len: linux.socklen_t = @sizeOf(i32);
+    _ = linux.getsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.ERROR,
+        @ptrCast(&err_val),
+        &err_len,
+    );
+    return err_val;
 }
 
 pub fn parseIp4(text: []const u8) Error!linux.sockaddr.in {
@@ -81,6 +95,16 @@ fn seconds(nanoseconds: u64) f64 {
 
 pub fn currentSeconds() f64 {
     return seconds(monotonicNs() catch unreachable);
+}
+
+fn spinLock(flag: *std.atomic.Value(u32)) void {
+    while (flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn spinUnlock(flag: *std.atomic.Value(u32)) void {
+    flag.store(0, .release);
 }
 
 pub const Sender = struct {
@@ -140,10 +164,14 @@ pub const Sender = struct {
     pub fn controlGet(self: *Sender, mode: protocol.ControlMode) void {
         switch (mode) {
             .robot => {
-                // The vendor library first sends a zeroed command, waits two
-                // seconds and only then releases control.
-                var zero_command = std.mem.zeroes(protocol.RobotCmd);
-                self.sendCmd(&zero_command);
+                // Match the vendor library: enter damping protection
+                // (kd = 5.0 on all 12 joints) for two seconds before
+                // releasing control back to the onboard controller.
+                var damping_command = std.mem.zeroes(protocol.RobotCmd);
+                for (&damping_command.joint_cmd) |*joint| {
+                    joint.kd = 5.0;
+                }
+                self.sendCmd(&damping_command);
                 sleepNs(2 * std.time.ns_per_s);
                 self.sendValue(protocol.cmd_release_control, 0);
             },
@@ -173,23 +201,33 @@ pub const Receiver = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Protects `state` between the receive thread and the control loop.
     lock_state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Protects `callback` and `user_data` so registration is thread-safe.
+    lock_cb: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     state: protocol.RobotData = std.mem.zeroes(protocol.RobotData),
     callback: ?MessageCallback = null,
     user_data: ?*anyopaque = null,
 
-    pub fn init() Error!Receiver {
+    pub fn initOn(ip: []const u8, port: u16) Error!Receiver {
+        const address = try makeAddress(ip, port);
         const fd = try openUdpSocket();
         errdefer _ = linux.close(fd);
 
-        var address = linux.sockaddr.in{
-            .family = @intCast(linux.AF.INET),
-            .port = std.mem.nativeToBig(u16, protocol.receive_port),
-            .addr = 0,
-        };
         const rc = linux.bind(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in));
         if (linux.errno(rc) != .SUCCESS) return error.BindFailed;
 
         return .{ .fd = fd };
+    }
+
+    pub fn init() Error!Receiver {
+        return initOn("0.0.0.0", protocol.receive_port);
+    }
+
+    pub fn boundPort(self: *const Receiver) Error!u16 {
+        var bound: linux.sockaddr.in = undefined;
+        var length: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        const rc = linux.getsockname(self.fd, @ptrCast(&bound), &length);
+        if (linux.errno(rc) != .SUCCESS) return error.GetsocknameFailed;
+        return std.mem.bigToNative(u16, bound.port);
     }
 
     pub fn deinit(self: *Receiver) void {
@@ -203,9 +241,12 @@ pub const Receiver = struct {
 
     pub fn registerCallback(
         self: *Receiver,
-        callback: MessageCallback,
+        callback: ?MessageCallback,
         user_data: ?*anyopaque,
     ) void {
+        spinLock(&self.lock_cb);
+        defer spinUnlock(&self.lock_cb);
+
         self.callback = callback;
         self.user_data = user_data;
     }
@@ -220,20 +261,10 @@ pub const Receiver = struct {
         };
     }
 
-    fn lock(self: *Receiver) void {
-        while (self.lock_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    fn unlock(self: *Receiver) void {
-        self.lock_state.store(0, .release);
-    }
-
     /// Returns a torn-read-free copy of the newest robot state.
     pub fn getState(self: *Receiver) protocol.RobotData {
-        self.lock();
-        defer self.unlock();
+        spinLock(&self.lock_state);
+        defer spinUnlock(&self.lock_state);
 
         var snapshot: protocol.RobotData = undefined;
         @memcpy(std.mem.asBytes(&snapshot), std.mem.asBytes(&self.state));
@@ -241,8 +272,8 @@ pub const Receiver = struct {
     }
 
     fn publish(self: *Receiver, state: protocol.RobotData) void {
-        self.lock();
-        defer self.unlock();
+        spinLock(&self.lock_state);
+        defer spinUnlock(&self.lock_state);
 
         self.state = state;
     }
@@ -253,7 +284,13 @@ pub const Receiver = struct {
         const state = protocol.decodeRobotData(frame) orelse return;
 
         self.publish(state);
-        if (self.callback) |callback| callback(frame.code, self.user_data);
+
+        spinLock(&self.lock_cb);
+        const callback = self.callback;
+        const user_data = self.user_data;
+        spinUnlock(&self.lock_cb);
+
+        if (callback) |cb| cb(frame.code, user_data);
     }
 
     fn receiveLoop(self: *Receiver) void {
@@ -272,7 +309,13 @@ pub const Receiver = struct {
                 else => return,
             }
             if (poll_rc == 0) continue;
-            if (poll_fds[0].revents & linux.POLL.IN == 0) continue;
+            if (poll_fds[0].revents & linux.POLL.NVAL != 0) return;
+            if (poll_fds[0].revents & linux.POLL.IN == 0) {
+                if (poll_fds[0].revents & (linux.POLL.ERR | linux.POLL.HUP) != 0) {
+                    _ = clearSocketError(self.fd);
+                }
+                continue;
+            }
 
             var source: linux.sockaddr = undefined;
             var source_length: linux.socklen_t = @sizeOf(linux.sockaddr);
@@ -286,7 +329,7 @@ pub const Receiver = struct {
             );
             const received: usize = switch (linux.errno(rc)) {
                 .SUCCESS => @intCast(rc),
-                .INTR, .AGAIN => continue,
+                .INTR, .AGAIN, .CONNREFUSED => continue,
                 else => return,
             };
             self.handlePacket(buffer[0..received]);
@@ -299,27 +342,33 @@ pub const Timer = struct {
     next_ns: u64,
 
     pub fn init(interval_ms: u32) Error!Timer {
-        if (interval_ms == 0 or interval_ms > 999) return error.InvalidInterval;
+        if (interval_ms == 0) return error.InvalidInterval;
         return .{
             .interval_ns = @as(u64, interval_ms) * std.time.ns_per_ms,
             .next_ns = try monotonicNs(),
         };
     }
 
-    /// Blocks until the next tick. Mirrors `DRTimer::TimerInterrupt`.
+    /// Blocks until the next tick. Missed intervals (for example during the
+    /// seven-second `robotStateInit()` call) are drained in one step, matching
+    /// Linux `timerfd` so the loop never bursts catch-up ticks.
     pub fn wait(self: *Timer) void {
-        self.next_ns += self.interval_ns;
+        const now = monotonicNs() catch return;
+        const next = self.next_ns + self.interval_ns;
+        if (now >= next) {
+            const missed = (now - self.next_ns) / self.interval_ns;
+            self.next_ns += missed * self.interval_ns;
+            return;
+        }
+        self.next_ns = next;
 
+        const target = linux.timespec{
+            .sec = @intCast(self.next_ns / std.time.ns_per_s),
+            .nsec = @intCast(self.next_ns % std.time.ns_per_s),
+        };
         while (true) {
-            const now = monotonicNs() catch return;
-            if (now >= self.next_ns) return;
-
-            const remaining = self.next_ns - now;
-            var request = linux.timespec{
-                .sec = @intCast(remaining / std.time.ns_per_s),
-                .nsec = @intCast(remaining % std.time.ns_per_s),
-            };
-            if (linux.errno(linux.nanosleep(&request, null)) == .INTR) continue;
+            const rc = linux.clock_nanosleep(.MONOTONIC, .{ .ABSTIME = true }, &target, null);
+            if (linux.errno(rc) == .INTR) continue;
             return;
         }
     }

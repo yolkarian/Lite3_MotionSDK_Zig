@@ -18,6 +18,11 @@ Zig，整个链路有四层、每种架构两个二进制 blob，并且依赖 li
 
 通信协议是从厂商二进制中逆向出来的（见[协议](#7-协议)），并非云深处官方实现。
 
+> **上游状态：** 云深处现在推荐使用
+> [rl_training](https://github.com/DeepRoboticsLab/rl_training) 和
+> [Lite3_rl_deploy](https://github.com/DeepRoboticsLab/Lite3_rl_deploy)。
+> 本仓库仍然是旧版 MotionSDK 的纯 Zig 实现。
+
 > **安全提示：** 关节级控制可能让机器人意外运动。首次运行请把机器人吊在测试
 > 架上，人员保持 5 m 以上距离，先确认通信正常，并随时准备急停或在机器人上
 > 停止 `jy_exe`。
@@ -30,6 +35,7 @@ Zig，整个链路有四层、每种架构两个二进制 blob，并且依赖 li
 - 产物：
   - `zig-out/bin/Lite_motion_demo` —— 起立 demo；
   - `zig-out/bin/lite3_loopback_test` —— 不需要机器人的传输层测试；
+  - `zig-out/bin/lite3_hw_test` —— 分级实机测试工具（`stage0`..`stage6`、`homing`）；
   - `zig-out/lib/liblite3_motion_sdk.a` —— 可选的 C ABI 库；
   - `zig-out/include/` —— C ABI 库的头文件。
 - 单元测试在构建主机上运行：`zig build test`。
@@ -78,6 +84,7 @@ src/c_api.zig            C ABI 导出（Sender_*、Receiver_*、UDPSocket_* 等�
 src/lite3_motion_sdk.zig 对外 Zig 模块
 src/main.zig             起立 demo
 src/loopback_test.zig    Linux 传输层测试，不需要机器人
+src/hw_test.zig          分级实机验证工具（stage0..stage6、homing）
 src/tests.zig            协议与运动学的主机单元测试
 include/lite3_motion_sdk.h C 伞形头文件（兼容旧 wrapper）
 include/wrapped/*.h      C ABI 声明
@@ -85,7 +92,6 @@ tests/c_api_test.c       C ABI 测试程序
 build.zig                Zig 构建脚本
 build.zig.zon            Zig 包清单
 img/                     README 图片
-URDF/                    机器人模型子模块（构建不需要）
 ```
 
 ## 4 环境要求
@@ -253,6 +259,15 @@ zig build loopback -Dtarget=x86_64-linux-gnu
 zig-out/bin/lite3_loopback_test
 ```
 
+构建分级实机测试工具（连接实机时先从只读的 `stage0` / `stage1` 开始，再逐步解锁）：
+
+```bash
+zig build hw-test -Dtarget=x86_64-linux-gnu
+zig-out/bin/lite3_hw_test stage0
+zig-out/bin/lite3_hw_test stage1
+zig-out/bin/lite3_hw_test stage6 --dry-run
+```
+
 在 macOS 上执行 `zig build` 会跳过仅限 Linux 的 demo 并打印警告；`zig build
 test` 仍然可用。
 
@@ -292,8 +307,12 @@ RobotCmd  = 240 字节   （12 × JointCmd，每个 20 字节）
 RobotData = 336 字节   （tick + imu + 12 × JointData + 12 × f64 接触力）
 ```
 
-厂商的 `Sender::CmdDone` 有一个怪癖：发送单值命令时长度是 `12 + value` 而不是
-`12`。机器人会忽略多余字节，因此本实现始终只发送 12 字节。
+厂商的 `Sender::CmdDone` 在非零单值命令上有 bug：`Sender::SetCmd(code, value)`
+传入空参数指针，但 `CmdDone` 仍然从中拷贝 `value` 字节导致段错误。本实现修复了
+该问题，始终只发送 12 字节单值帧。
+
+`controlGet(.robot)` 与厂商行为一致：先下发阻尼保护命令（12 个关节 `kd = 5.0`，
+其余字段为 `0`），等待 2 秒后再发送 `0x113`（`type = 0`、`value = 0`）。
 
 协议来自对厂商二进制的逆向，正式使用前请先在吊起的机器人上验证。
 
@@ -391,8 +410,8 @@ sender.controlGet(.sdk);                            // 0x114，获取控制权
 sender.setCmd(code, value);                         // 任意单值命令
 ```
 
-`robotStateInit()` 会阻塞约 7 秒，`controlGet(.robot)` 会阻塞约 2 秒，与厂商库
-一致。
+`robotStateInit()` 会阻塞约 7 秒；`controlGet(.robot)` 会先下发阻尼保护
+（12 个关节 `kd = 5.0`）并阻塞约 2 秒后再交还控制权，与厂商库一致。
 
 ### 10.2 Receiver
 
@@ -400,11 +419,13 @@ sender.setCmd(code, value);                         // 任意单值命令
 var receiver = try sdk.Receiver.init();             // 绑定 0.0.0.0:43897
 defer receiver.deinit();
 
-receiver.registerCallback(onUpdate, user_data);     // 必须在 start() 之前
+receiver.registerCallback(onUpdate, user_data);     // start() 前后注册均线程安全
 try receiver.start();
 
 const state = receiver.getState();                  // 336 字节拷贝，无数据竞争
 ```
+
+测试或自定义端口可使用 `Receiver.initOn(ip, port)` 和 `receiver.boundPort()`。
 
 回调在接收线程上运行，收到 `0x0906` 时触发：
 
@@ -417,7 +438,7 @@ fn onUpdate(code: u32, user_data: ?*anyopaque) void { ... }
 ### 10.3 Timer
 
 ```zig
-var timer = try sdk.Timer.init(1);                  // 1 ms，必须在 1..999
+var timer = try sdk.Timer.init(1);                  // 周期单位 ms（>= 1）
 const start = timer.currentTime();
 
 while (true) {
@@ -427,16 +448,18 @@ while (true) {
 }
 ```
 
-`currentTime()` 和 `intervalTime()` 使用 `CLOCK_MONOTONIC`，单位是秒。
+`wait()` 使用 `CLOCK_MONOTONIC` 绝对时间休眠，并一次性清掉错过的周期（与 Linux
+`timerfd` 一致），`robotStateInit()` 等长阻塞调用后不会出现补发爆发。
 
 ### 10.4 类型
 
-- `RobotCmd` 包含 12 个 `JointCmd`。
+- `RobotCmd` 包含 12 个 `JointCmd`（提供 `flLeg()` / `frLeg()` / `hlLeg()` / `hrLeg()`）。
 - `JointCmd` 字段：`position`、`velocity`、`torque`、`kp`、`kd`。
 - `RobotData` 包含 `tick`、`imu`、`joint_data`、`contact_force`。
 - 腿顺序：`FL`、`FR`、`HL`、`HR`。
 - 每条腿的关节顺序：`HipX`、`HipY`、`Knee`。
-- `ImuData.buffer_float`：角度、角速度、加速度（9 个 float）。
+- `ImuData` 提供 `buffer_float` 以及 `angleRoll()` / `anglePitch()` /
+  `angleYaw()`、`angularVelocity*()`、`accX()` / `accY()` / `accZ()`。
 
 ### 10.5 运动辅助函数
 
@@ -556,15 +579,16 @@ C ABI 说明：
 - 句柄是不透明的 `void*`/结构体指针，由对应的 `*_destroy` 释放。
 - `Receiver_create` 会启动接收线程，与旧厂商 wrapper 一致；`Receiver_startWork`
   是幂等的。
-- `Receiver_getState` 返回内部拷贝的指针，每次调用都会刷新，因此在下一次调用
-  前保持稳定。
-- `Receiver_registerCallback` 和 `UDPSocket` 回调都在接收线程上执行。
+- `Receiver_getState` 返回内部状态的指针，每次收到 `0x0906` 都会实时更新，
+  因此像原版 `main.c` 一样在循环前调用一次并持续解引用即可。
+- `Receiver_registerCallback` 和 `UDPSocket` 回调与接收线程同步，并在接收线程
+  上执行。
 - `Command_CreateWithParameters` 只保存调用者的指针，不拷贝，与旧 wrapper 一致；
   缓冲区需要在 `Command_Destroy` 之前保持有效。
-- `DRTimer_interrupt` 阻塞到下一个 tick 并返回 `false`，与厂商定时器的正常行为
-  一致。
-- `kDegree2Radian` 在 `motionexample.h` 中是 `static const`，多个 C 文件包含该
-  头文件不会产生重复定义。
+- `DRTimer_interrupt` 阻塞到下一个 tick 并返回 `false`（定时器未初始化时返回
+  `true`），与厂商定时器的循环模式一致。
+- `kDegree2Radian` 在 `motionexample.h` 中是 `static const`，且头文件带有
+  include guard，多个 C 文件包含不会产生重复定义。
 - C API 支持数字 IPv4 或主机名（`getaddrinfo`）；纯 Zig 的 `Sender.init` 只接受
   数字 IPv4 字符串。
 - Zig 目标文件没有 `.note.GNU-stack` 段。用非 Zig 编译器链接时加上
@@ -577,4 +601,6 @@ C ABI 说明：
 2. Wi-Fi 延迟和丢包会影响高频控制，控制实验优先使用网口。
 3. 本仓库的协议是从厂商二进制逆向出来的，云深处不提供支持；固件升级可能改变
    协议。
-4. `URDF` 目录是保留作参考的未使用子模块，构建不需要它。
+4. 官方 `main.cpp` 里的 `Sender::SendCmd` 默认是注释掉的。本 demo 在收到第一个
+   `0x0906` 状态包后会真正下发命令；如需“只计算、不发送”的干跑模式，请注释掉
+   `src/main.zig` 中的 `sender.sendCmd(...)`。

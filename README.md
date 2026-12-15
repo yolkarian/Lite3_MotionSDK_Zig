@@ -20,6 +20,11 @@ removes all of them:
 The wire protocol was recovered from the vendor libraries (see
 [Protocol](#7-protocol)). It is not an official DeepRobotics implementation.
 
+> **Upstream status:** DeepRobotics now recommends
+> [rl_training](https://github.com/DeepRoboticsLab/rl_training) and
+> [Lite3_rl_deploy](https://github.com/DeepRoboticsLab/Lite3_rl_deploy).
+> This repository remains a pure-Zig implementation of the legacy MotionSDK.
+
 > **Safety notice:** Joint-level control can move the robot unexpectedly. Keep
 > the robot suspended on a test stand, keep people at least 5 m away, verify
 > communication first, and be ready to emergency-stop or stop `jy_exe` on the
@@ -33,6 +38,7 @@ The wire protocol was recovered from the vendor libraries (see
 - Artifacts:
   - `zig-out/bin/Lite_motion_demo` — stand-up demo;
   - `zig-out/bin/lite3_loopback_test` — transport test, no robot required;
+  - `zig-out/bin/lite3_hw_test` — staged hardware validation tool (`stage0`..`stage6`, `homing`);
   - `zig-out/lib/liblite3_motion_sdk.a` — optional C ABI library;
   - `zig-out/include/` — C headers for the C ABI library.
 - Unit tests run on the build host with `zig build test`.
@@ -84,6 +90,7 @@ src/c_api.zig            C ABI exports (Sender_*, Receiver_*, UDPSocket_*, ...)
 src/lite3_motion_sdk.zig public Zig module
 src/main.zig             stand-up demo
 src/loopback_test.zig    Linux transport test, no robot required
+src/hw_test.zig          staged hardware validation tool (stage0..stage6, homing)
 src/tests.zig            host unit tests for protocol and motion math
 include/lite3_motion_sdk.h C umbrella header (compatible with the old wrapper)
 include/wrapped/*.h      C ABI declarations
@@ -91,7 +98,6 @@ tests/c_api_test.c       C ABI test program
 build.zig                Zig build script
 build.zig.zon            Zig package manifest
 img/                     README images
-URDF/                    robot model submodule (not required to build)
 ```
 
 ## 4 Requirements
@@ -265,6 +271,16 @@ zig build loopback -Dtarget=x86_64-linux-gnu
 zig-out/bin/lite3_loopback_test
 ```
 
+Build the staged hardware test tool (run against a live Lite3, starting from
+read-only `stage0` and `stage1` before arming higher stages):
+
+```bash
+zig build hw-test -Dtarget=x86_64-linux-gnu
+zig-out/bin/lite3_hw_test stage0
+zig-out/bin/lite3_hw_test stage1
+zig-out/bin/lite3_hw_test stage6 --dry-run
+```
+
 If you build on macOS, `zig build` skips the Linux-only demo and prints a
 warning; `zig build test` still works.
 
@@ -305,9 +321,14 @@ RobotCmd  = 240 bytes   (12 x JointCmd, 20 bytes each)
 RobotData = 336 bytes   (tick + imu + 12 x JointData + 12 x f64 contact forces)
 ```
 
-The vendor's `Sender::CmdDone` has a quirk: for a single-value command it sends
-`12 + value` bytes instead of `12`. The robot ignores the trailing bytes, so
-this implementation always sends exactly 12 bytes.
+The vendor's `Sender::CmdDone` has a bug for non-zero single-value commands:
+`Sender::SetCmd(code, value)` passes a null parameter pointer while `CmdDone`
+still copies `value` bytes from it, causing a segmentation fault. This
+implementation fixes that and always sends a 12-byte single-value frame.
+
+`controlGet(.robot)` matches the vendor sequence: it sends a damping command
+(`kd = 5.0`, all other fields `0`, on all 12 joints), sleeps 2 seconds, and
+then sends `0x113` (`type = 0`, `value = 0`).
 
 The protocol is recovered from the vendor binaries; verify it on a suspended
 robot before trusting it with a live machine.
@@ -410,7 +431,8 @@ sender.setCmd(code, value);                         // arbitrary single-value co
 ```
 
 `robotStateInit()` blocks for about seven seconds, and `controlGet(.robot)`
-blocks for about two seconds. Both delays match the vendor library.
+sends damping (`kd = 5.0` on all 12 joints) and blocks for about two seconds
+before releasing control. Both match the vendor library.
 
 ### 10.2 Receiver
 
@@ -418,11 +440,14 @@ blocks for about two seconds. Both delays match the vendor library.
 var receiver = try sdk.Receiver.init();             // bind 0.0.0.0:43897
 defer receiver.deinit();
 
-receiver.registerCallback(onUpdate, user_data);     // call before start()
+receiver.registerCallback(onUpdate, user_data);     // thread-safe before or after start()
 try receiver.start();
 
 const state = receiver.getState();                  // 336-byte copy, race-free
 ```
+
+For tests or custom ports, use `Receiver.initOn(ip, port)` and
+`receiver.boundPort()`.
 
 The callback runs on the receive thread and receives `0x0906`:
 
@@ -435,7 +460,7 @@ fn onUpdate(code: u32, user_data: ?*anyopaque) void { ... }
 ### 10.3 Timer
 
 ```zig
-var timer = try sdk.Timer.init(1);                  // 1 ms, must be 1..999
+var timer = try sdk.Timer.init(1);                  // interval in ms (>= 1)
 const start = timer.currentTime();
 
 while (true) {
@@ -445,16 +470,19 @@ while (true) {
 }
 ```
 
-`currentTime()` and `intervalTime()` use `CLOCK_MONOTONIC` and return seconds.
+`wait()` uses `CLOCK_MONOTONIC` with absolute-time sleep and drains missed
+periods in one step (like Linux `timerfd`), so blocking calls such as
+`robotStateInit()` never cause a catch-up burst.
 
 ### 10.4 Types
 
-- `RobotCmd` contains 12 `JointCmd` entries.
+- `RobotCmd` contains 12 `JointCmd` entries (`flLeg()` / `frLeg()` / `hlLeg()` / `hrLeg()`).
 - `JointCmd` fields: `position`, `velocity`, `torque`, `kp`, `kd`.
 - `RobotData` contains `tick`, `imu`, `joint_data`, `contact_force`.
 - Leg order: `FL`, `FR`, `HL`, `HR`.
 - Joint order per leg: `HipX`, `HipY`, `Knee`.
-- `ImuData.buffer_float`: angles, angular velocities, accelerations (9 floats).
+- `ImuData` provides `buffer_float` plus `angleRoll()` / `anglePitch()` /
+  `angleYaw()`, `angularVelocity*()`, and `accX()` / `accY()` / `accZ()`.
 
 ### 10.5 Motion helpers
 
@@ -575,16 +603,17 @@ C ABI notes:
 - Handles are opaque `void*`/struct pointers; destroy functions free them.
 - `Receiver_create` starts the receive thread, like the old vendor wrapper;
   `Receiver_startWork` is idempotent.
-- `Receiver_getState` returns a pointer to an internal copy that is refreshed
-  on every call, so it is stable until the next call.
-- `Receiver_registerCallback` and the `UDPSocket` callbacks run on the receive
-  thread.
+- `Receiver_getState` returns a pointer to internal state that is updated live
+  whenever a `0x0906` packet arrives, so acquiring it once before the control
+  loop (as in the original `main.c`) works directly.
+- `Receiver_registerCallback` and the `UDPSocket` callbacks are synchronized
+  with the receive thread and execute on the receive thread.
 - `Command_CreateWithParameters` keeps the caller's pointer, matching the old
   wrapper. Keep the buffer alive until `Command_Destroy`.
-- `DRTimer_interrupt` blocks until the next tick and returns `false`, matching
-  the vendor timer's normal behavior.
-- `kDegree2Radian` is a `static const` in `motionexample.h`, so including the
-  header in several C files is safe.
+- `DRTimer_interrupt` blocks until the next tick and returns `false` (or `true`
+  if the timer was not initialized), matching the vendor timer's loop pattern.
+- `kDegree2Radian` is a `static const` in `motionexample.h`, and the headers
+  have include guards, so including them across multiple C files is safe.
 - The C API accepts numeric IPv4 or a hostname (`getaddrinfo`); the pure-Zig
   `Sender.init` takes a numeric IPv4 string only.
 - Zig object files do not carry a `.note.GNU-stack` section. Add
@@ -600,5 +629,7 @@ C ABI notes:
 3. The protocol in this repository was reverse-engineered from the vendor
    binaries and is not supported by DeepRobotics. Firmware updates may change
    it.
-4. The `URDF` directory is an unused submodule kept for reference; it is not
-   required to build.
+4. The official `main.cpp` ships with `Sender::SendCmd` commented out. This
+   demo enables it after the first `0x0906` state packet so the stand-up
+   sequence runs; comment out `sender.sendCmd(...)` in `src/main.zig` for a
+   compute-only dry run.

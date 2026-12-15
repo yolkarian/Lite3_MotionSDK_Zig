@@ -7,7 +7,7 @@
 //!   offset 0  u32  command code
 //!   offset 4  u32  value (type = 0) or payload size (type = 1)
 //!   offset 8  u8   type: 0 = single value, 1 = parameter block
-//!   offset 9  u8   message counter (the vendor SDK always sends 0)
+//!   offset 9  u24  message counter (3 bytes; the vendor SDK always sends 0)
 //!   offset 12 ...  payload
 //!
 //! The robot accepts commands on UDP port 43893 and uploads state to UDP
@@ -52,6 +52,19 @@ pub const JointData = extern struct {
 
 pub const LegData = extern struct {
     joint_data: [12]JointData,
+
+    pub fn flLeg(self: *const LegData) *const [3]JointData {
+        return self.joint_data[0..3];
+    }
+    pub fn frLeg(self: *const LegData) *const [3]JointData {
+        return self.joint_data[3..6];
+    }
+    pub fn hlLeg(self: *const LegData) *const [3]JointData {
+        return self.joint_data[6..9];
+    }
+    pub fn hrLeg(self: *const LegData) *const [3]JointData {
+        return self.joint_data[9..12];
+    }
 };
 
 pub const JointCmd = extern struct {
@@ -64,19 +77,73 @@ pub const JointCmd = extern struct {
 
 pub const RobotCmd = extern struct {
     joint_cmd: [12]JointCmd,
+
+    pub fn flLeg(self: *RobotCmd) *[3]JointCmd {
+        return self.joint_cmd[0..3];
+    }
+    pub fn frLeg(self: *RobotCmd) *[3]JointCmd {
+        return self.joint_cmd[3..6];
+    }
+    pub fn hlLeg(self: *RobotCmd) *[3]JointCmd {
+        return self.joint_cmd[6..9];
+    }
+    pub fn hrLeg(self: *RobotCmd) *[3]JointCmd {
+        return self.joint_cmd[9..12];
+    }
 };
 
 /// Layout of `ImuData::buffer_float`:
 ///   0..3 angle_roll / angle_pitch / angle_yaw (degrees)
-///   3..6 angular_velocity_roll / pitch / yaw (degrees/s)
+///   3..6 angular_velocity_roll / pitch / yaw (rad/s on hardware; vendor header says deg/s)
 ///   6..9 acc_x / acc_y / acc_z (m/s^2)
 pub const ImuData = extern struct {
     timestamp: i32,
     buffer_float: [9]f32,
+
+    pub fn angleRoll(self: *const ImuData) f32 {
+        return self.buffer_float[0];
+    }
+    pub fn anglePitch(self: *const ImuData) f32 {
+        return self.buffer_float[1];
+    }
+    pub fn angleYaw(self: *const ImuData) f32 {
+        return self.buffer_float[2];
+    }
+    pub fn angularVelocityRoll(self: *const ImuData) f32 {
+        return self.buffer_float[3];
+    }
+    pub fn angularVelocityPitch(self: *const ImuData) f32 {
+        return self.buffer_float[4];
+    }
+    pub fn angularVelocityYaw(self: *const ImuData) f32 {
+        return self.buffer_float[5];
+    }
+    pub fn accX(self: *const ImuData) f32 {
+        return self.buffer_float[6];
+    }
+    pub fn accY(self: *const ImuData) f32 {
+        return self.buffer_float[7];
+    }
+    pub fn accZ(self: *const ImuData) f32 {
+        return self.buffer_float[8];
+    }
 };
 
 pub const ContactForce = extern struct {
     leg_force: [12]f64,
+
+    pub fn flLeg(self: *const ContactForce) *const [3]f64 {
+        return self.leg_force[0..3];
+    }
+    pub fn frLeg(self: *const ContactForce) *const [3]f64 {
+        return self.leg_force[3..6];
+    }
+    pub fn hlLeg(self: *const ContactForce) *const [3]f64 {
+        return self.leg_force[6..9];
+    }
+    pub fn hrLeg(self: *const ContactForce) *const [3]f64 {
+        return self.leg_force[9..12];
+    }
 };
 
 pub const RobotData = extern struct {

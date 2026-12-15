@@ -15,7 +15,7 @@ typedef struct UDPServerHandle UDPServerHandle ;
 typedef void (*UDPServer_OnError)(int errorCode, const char* errorMessage);
 
 // Create and destroy UDPServerHandle
-UDPServerHandle * UDPServer_create();
+UDPServerHandle * UDPServer_create(void);
 void UDPServer_destroy(UDPServerHandle * server);
 
 // Bind functions

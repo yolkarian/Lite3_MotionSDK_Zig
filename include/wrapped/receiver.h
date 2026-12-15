@@ -17,7 +17,7 @@ typedef void (*ReceiverCallback)(int instruction, void* user_data);
 
 /// @brief Create a new Receiver object
 /// @return Pointer to the ReceiverHandle, or NULL on failure
-ReceiverHandle* Receiver_create();
+ReceiverHandle* Receiver_create(void);
 
 /// @brief Destroy a Receiver object
 /// @param handle Pointer to the ReceiverHandle

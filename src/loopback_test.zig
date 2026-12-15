@@ -118,9 +118,9 @@ fn testSender() !void {
     sender.controlGet(.sdk);
     const control_packet = try receive(listener.fd, &buffer, 1000);
     const control_frame = protocol.decodeFrame(control_packet) orelse return error.TestFailed;
-    try check(control_frame.code == protocol.cmd_acquire_control, "controlGet code");
-    try check(control_frame.kind == .single_value, "controlGet kind");
-    try check(control_frame.arg == 0, "controlGet value");
+    try check(control_frame.code == protocol.cmd_acquire_control, "controlGet sdk code");
+    try check(control_frame.kind == .single_value, "controlGet sdk kind");
+    try check(control_frame.arg == 0, "controlGet sdk value");
 
     sender.allJointBackZero();
     const zero_packet = try receive(listener.fd, &buffer, 1000);
@@ -128,6 +128,26 @@ fn testSender() !void {
     try check(zero_frame.code == protocol.cmd_all_joint_back_zero, "allJointBackZero code");
     try check(zero_frame.kind == .single_value, "allJointBackZero kind");
     try check(zero_frame.arg == 0, "allJointBackZero value");
+
+    // Verify controlGet(.robot) sends damping (kd = 5.0) for 2 s, then 0x113.
+    sender.controlGet(.robot);
+    const damp_packet = try receive(listener.fd, &buffer, 1000);
+    const damp_frame = protocol.decodeFrame(damp_packet) orelse return error.TestFailed;
+    try check(damp_frame.code == protocol.cmd_send_cmd, "controlGet robot damping code");
+    try check(damp_frame.kind == .multi_value, "controlGet robot damping kind");
+    try check(damp_frame.payload.len == @sizeOf(protocol.RobotCmd), "controlGet robot damping len");
+    var damping_cmd: protocol.RobotCmd = undefined;
+    @memcpy(std.mem.asBytes(&damping_cmd), damp_frame.payload);
+    for (damping_cmd.joint_cmd) |joint| {
+        try check(joint.position == 0 and joint.velocity == 0 and joint.torque == 0 and joint.kp == 0, "damping zero fields");
+        try check(joint.kd == 5.0, "damping kd == 5.0");
+    }
+
+    const release_packet = try receive(listener.fd, &buffer, 1000);
+    const release_frame = protocol.decodeFrame(release_packet) orelse return error.TestFailed;
+    try check(release_frame.code == protocol.cmd_release_control, "controlGet robot release code");
+    try check(release_frame.kind == .single_value, "controlGet robot release kind");
+    try check(release_frame.arg == 0, "controlGet robot release value");
 
     std.debug.print("ok sender\n", .{});
 }
@@ -138,11 +158,15 @@ fn testReceiver() !void {
     const sender_fd: linux.fd_t = @intCast(sender_fd_rc);
     defer _ = linux.close(sender_fd);
 
-    var receiver = try sdk.Receiver.init();
+    // Bind an ephemeral loopback port so live robot streams on 43897 cannot
+    // interfere with this test.
+    var receiver = try sdk.Receiver.initOn("127.0.0.1", 0);
     defer receiver.deinit();
+    const port = try receiver.boundPort();
 
-    receiver.registerCallback(onUpdate, &updates);
     try receiver.start();
+    // Register callback after start() to verify thread-safe registration.
+    receiver.registerCallback(onUpdate, &updates);
 
     var state = std.mem.zeroes(protocol.RobotData);
     state.tick = 99;
@@ -158,7 +182,7 @@ fn testReceiver() !void {
         .multi_value,
         std.mem.asBytes(&state),
     );
-    try sendTo(sender_fd, loopbackAddress(protocol.receive_port), frame);
+    try sendTo(sender_fd, loopbackAddress(port), frame);
 
     var waited_ms: usize = 0;
     while (updates.load(.acquire) == 0 and waited_ms < 1000) : (waited_ms += 10) {
@@ -168,9 +192,9 @@ fn testReceiver() !void {
 
     const received = receiver.getState();
     try check(received.tick == 99, "received tick");
-    try check(received.imu.buffer_float[0] == 1.25, "received imu");
-    try check(received.joint_data.joint_data[3].position == -0.5, "received joint");
-    try check(received.contact_force.leg_force[7] == 12.5, "received force");
+    try check(received.imu.angleRoll() == 1.25, "received imu");
+    try check(received.joint_data.frLeg()[0].position == -0.5, "received joint");
+    try check(received.contact_force.hlLeg()[1] == 12.5, "received force");
 
     std.debug.print("ok receiver\n", .{});
 }
@@ -184,7 +208,24 @@ fn testTimer() !void {
 
     const elapsed = timer.intervalTime(start);
     try check(elapsed >= 0.9 and elapsed <= 2.0, "timer 1 kHz pacing");
-    std.debug.print("ok timer ({d:.3}s for 1000 ticks)\n", .{elapsed});
+
+    // Simulate a 200 ms blocking call (like robotStateInit) after Timer.init:
+    // missed ticks must be drained in one step, never replayed as a burst.
+    var delayed = try sdk.Timer.init(1);
+    sleepMs(200);
+    const delayed_start = delayed.currentTime();
+    var delayed_ticks: usize = 0;
+    while (delayed_ticks < 200) : (delayed_ticks += 1) delayed.wait();
+    const delayed_elapsed = delayed.intervalTime(delayed_start);
+    try check(delayed_elapsed >= 0.18 and delayed_elapsed <= 0.5, "timer no catch-up burst");
+
+    // Intervals >= 1000 ms must also be accepted.
+    _ = try sdk.Timer.init(1000);
+
+    std.debug.print(
+        "ok timer ({d:.3}s for 1000 ticks, {d:.3}s after 200ms stall)\n",
+        .{ elapsed, delayed_elapsed },
+    );
 }
 
 pub fn main() !void {

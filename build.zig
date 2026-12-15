@@ -128,4 +128,20 @@ fn addDemo(
     const install_loopback = b.addInstallArtifact(loopback, .{});
     const loopback_step = b.step("loopback", "Build the Linux loopback transport test");
     loopback_step.dependOn(&install_loopback.step);
+
+    // Progressive hardware validation tool (stage0..stage6).
+    const hw_test = b.addExecutable(.{
+        .name = "lite3_hw_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hw_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "lite3_motion_sdk", .module = sdk_module },
+            },
+        }),
+    });
+    const install_hw_test = b.addInstallArtifact(hw_test, .{});
+    const hw_test_step = b.step("hw-test", "Build the staged hardware test tool");
+    hw_test_step.dependOn(&install_hw_test.step);
 }

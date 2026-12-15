@@ -29,6 +29,8 @@ pub const SocketOnRaw = *const fn (
     user_data: ?*anyopaque,
 ) callconv(.c) void;
 
+const einval: c_int = @intCast(@backingInt(linux.E.INVAL));
+
 fn alloc(comptime T: type) ?*T {
     const raw = std.c.malloc(@sizeOf(T)) orelse return null;
     const pointer: *T = @ptrCast(@alignCast(raw));
@@ -46,6 +48,16 @@ fn report(on_error: ?SocketOnError, code: c_int, message: [*:0]const u8) void {
 
 fn errnoCode(rc: anytype) c_int {
     return @intCast(@backingInt(linux.errno(rc)));
+}
+
+fn spinLock(flag: *std.atomic.Value(u32)) void {
+    while (flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn spinUnlock(flag: *std.atomic.Value(u32)) void {
+    flag.store(0, .release);
 }
 
 fn resolveAddressZ(host: [*:0]const u8, port: u16) ?linux.sockaddr.in {
@@ -67,6 +79,7 @@ fn resolveAddressZ(host: [*:0]const u8, port: u16) ?linux.sockaddr.in {
 
     var current = result;
     while (current) |info| : (current = info.next) {
+        if (info.family != @as(i32, @intCast(linux.AF.INET))) continue;
         const raw = info.addr orelse continue;
         const address: *const linux.sockaddr.in = @ptrCast(@alignCast(raw));
         var copy = address.*;
@@ -164,7 +177,11 @@ export fn Sender_setCmd(handle: ?*anyopaque, code: u32, value: u32) void {
 
 const CReceiver = struct {
     receiver: sdk.Receiver,
+    /// Updated live on the receive thread whenever a 0x0906 packet arrives so
+    /// a C pointer returned once by `Receiver_getState()` keeps seeing fresh
+    /// robot data (matching the vendor C++ `Receiver::GetState()` pattern).
     state: protocol.RobotData = std.mem.zeroes(protocol.RobotData),
+    cb_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     callback: ?ReceiverCallback = null,
     user_data: ?*anyopaque = null,
 };
@@ -172,7 +189,14 @@ const CReceiver = struct {
 fn receiverTrampoline(code: u32, user_data: ?*anyopaque) void {
     const raw = user_data orelse return;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
-    if (receiver.callback) |callback| callback(@intCast(code), receiver.user_data);
+    receiver.state = receiver.receiver.getState();
+
+    spinLock(&receiver.cb_lock);
+    const callback = receiver.callback;
+    const cb_user_data = receiver.user_data;
+    spinUnlock(&receiver.cb_lock);
+
+    if (callback) |cb| cb(@intCast(code), cb_user_data);
 }
 
 export fn Receiver_create() ?*anyopaque {
@@ -210,6 +234,8 @@ export fn Receiver_registerCallback(
 ) void {
     const raw = handle orelse return;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
+    spinLock(&receiver.cb_lock);
+    defer spinUnlock(&receiver.cb_lock);
     receiver.callback = callback;
     receiver.user_data = user_data;
 }
@@ -217,7 +243,6 @@ export fn Receiver_registerCallback(
 export fn Receiver_getState(handle: ?*anyopaque) ?*protocol.RobotData {
     const raw = handle orelse return null;
     const receiver: *CReceiver = @ptrCast(@alignCast(raw));
-    receiver.state = receiver.receiver.getState();
     return &receiver.state;
 }
 
@@ -242,25 +267,32 @@ export fn DRTimer_destroy(handle: ?*anyopaque) void {
 export fn DRTimer_init(handle: ?*anyopaque, interval_ms: c_int) void {
     const raw = handle orelse return;
     const timer: *CTimer = @ptrCast(@alignCast(raw));
-    if (interval_ms <= 0) return;
+    if (interval_ms <= 0) {
+        std.log.err("DRTimer_init: invalid interval {d} ms", .{interval_ms});
+        return;
+    }
     timer.timer = sdk.Timer.init(@intCast(interval_ms)) catch null;
 }
 
 export fn DRTimer_interrupt(handle: ?*anyopaque) bool {
-    const raw = handle orelse return false;
+    const raw = handle orelse return true;
     const timer: *CTimer = @ptrCast(@alignCast(raw));
-    if (timer.timer) |*value| value.wait();
-    return false;
+    if (timer.timer) |*value| {
+        value.wait();
+        return false;
+    }
+    return true;
 }
 
 export fn DRTimer_getCurrentTime(handle: ?*anyopaque) f64 {
-    const raw = handle orelse return sdk.currentSeconds();
+    const raw = handle orelse return 0.0;
     const timer: *CTimer = @ptrCast(@alignCast(raw));
     if (timer.timer) |value| return value.currentTime();
     return sdk.currentSeconds();
 }
 
 export fn DRTimer_getIntervalTime(handle: ?*anyopaque, start_time: f64) f64 {
+    if (handle == null) return 0.0;
     return DRTimer_getCurrentTime(handle) - start_time;
 }
 
@@ -332,17 +364,18 @@ const CUDPSocket = struct {
     fd: linux.fd_t,
     connected: bool,
     on_error: ?SocketOnError = null,
+    cb_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     on_message: ?SocketOnMessage = null,
     on_raw: ?SocketOnRaw = null,
     message_user_data: ?*anyopaque = null,
     raw_user_data: ?*anyopaque = null,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
+    /// Heap-resident receive buffer to keep the receive thread stack small.
+    recv_buf: [65536]u8 = undefined,
 };
 
 fn udpReceiveLoop(socket: *CUDPSocket) void {
-    var buffer: [65536]u8 = undefined;
-
     while (socket.running.load(.acquire)) {
         var poll_fds = [_]linux.pollfd{.{
             .fd = socket.fd,
@@ -356,35 +389,48 @@ fn udpReceiveLoop(socket: *CUDPSocket) void {
             else => return,
         }
         if (poll_rc == 0) continue;
-        if (poll_fds[0].revents & linux.POLL.IN == 0) continue;
+        if (poll_fds[0].revents & linux.POLL.NVAL != 0) return;
+        if (poll_fds[0].revents & linux.POLL.IN == 0) {
+            if (poll_fds[0].revents & (linux.POLL.ERR | linux.POLL.HUP) != 0) {
+                _ = sdk.clearSocketError(socket.fd);
+            }
+            continue;
+        }
 
         var source: linux.sockaddr = undefined;
         var source_length: linux.socklen_t = @sizeOf(linux.sockaddr);
         const rc = linux.recvfrom(
             socket.fd,
-            &buffer,
-            buffer.len,
+            &socket.recv_buf,
+            socket.recv_buf.len,
             0,
             &source,
             &source_length,
         );
         const received: usize = switch (linux.errno(rc)) {
             .SUCCESS => @intCast(rc),
-            .INTR, .AGAIN => continue,
+            .INTR, .AGAIN, .CONNREFUSED => continue,
             else => return,
         };
 
-        buffer[@min(received, buffer.len - 1)] = 0;
+        socket.recv_buf[@min(received, socket.recv_buf.len - 1)] = 0;
         const address: *const linux.sockaddr.in = @ptrCast(@alignCast(&source));
         var host: [16]u8 = undefined;
         const host_ptr = formatIp4(address.addr, &host);
         const port = std.mem.bigToNative(u16, address.port);
 
-        if (socket.on_raw) |callback| {
-            callback(&buffer, @intCast(received), host_ptr, port, socket.raw_user_data);
+        spinLock(&socket.cb_lock);
+        const on_message = socket.on_message;
+        const message_user_data = socket.message_user_data;
+        const on_raw = socket.on_raw;
+        const raw_user_data = socket.raw_user_data;
+        spinUnlock(&socket.cb_lock);
+
+        if (on_message) |callback| {
+            callback(@ptrCast(&socket.recv_buf), host_ptr, port, message_user_data);
         }
-        if (socket.on_message) |callback| {
-            callback(@ptrCast(&buffer), host_ptr, port, socket.message_user_data);
+        if (on_raw) |callback| {
+            callback(&socket.recv_buf, @intCast(received), host_ptr, port, raw_user_data);
         }
     }
 }
@@ -394,16 +440,20 @@ export fn UDPSocket_Create(
     on_error: ?SocketOnError,
     use_connect: c_int,
 ) ?*anyopaque {
-    const fd: linux.fd_t = if (socket_id >= 0)
+    const owned_fd = socket_id < 0;
+    const fd: linux.fd_t = if (!owned_fd)
         @intCast(socket_id)
-    else
-        sdk.openUdpSocket() catch {
-            report(on_error, 0, "Socket creating error.");
+    else blk: {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+        if (linux.errno(rc) != .SUCCESS) {
+            report(on_error, errnoCode(rc), "Socket creating error.");
             return null;
-        };
+        }
+        break :blk @intCast(rc);
+    };
 
     const handle = alloc(CUDPSocket) orelse {
-        _ = linux.close(fd);
+        if (owned_fd) _ = linux.close(fd);
         return null;
     };
     handle.fd = fd;
@@ -412,7 +462,7 @@ export fn UDPSocket_Create(
     handle.running.store(true, .release);
     handle.thread = std.Thread.spawn(.{}, udpReceiveLoop, .{handle}) catch {
         handle.running.store(false, .release);
-        _ = linux.close(fd);
+        if (owned_fd) _ = linux.close(fd);
         release(handle);
         return null;
     };
@@ -439,13 +489,13 @@ export fn UDPSocket_SendTo(
     const raw = handle orelse return;
     const data = bytes orelse return;
     const host_text = host orelse {
-        report(on_error, 0, "Invalid address.");
+        report(on_error, einval, "Invalid address.");
         return;
     };
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
 
     const address = resolveAddressZ(host_text, port) orelse {
-        report(on_error, 0, "Invalid address.");
+        report(on_error, einval, "Invalid address.");
         return;
     };
     const rc = linux.sendto(
@@ -481,12 +531,12 @@ export fn UDPSocket_Connect(
 ) void {
     const raw = handle orelse return;
     const host_text = host orelse {
-        report(on_error, 0, "Invalid address.");
+        report(on_error, einval, "Invalid address.");
         return;
     };
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
     const address = resolveAddressZ(host_text, port) orelse {
-        report(on_error, 0, "Invalid address.");
+        report(on_error, einval, "Invalid address.");
         return;
     };
     const rc = linux.connect(socket.fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in));
@@ -550,6 +600,8 @@ export fn UDPSocket_SetOnMessageReceived(
 ) void {
     const raw = handle orelse return;
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
+    spinLock(&socket.cb_lock);
+    defer spinUnlock(&socket.cb_lock);
     socket.on_message = callback;
     socket.message_user_data = user_data;
 }
@@ -561,6 +613,8 @@ export fn UDPSocket_SetOnRawMessageReceived(
 ) void {
     const raw = handle orelse return;
     const socket: *CUDPSocket = @ptrCast(@alignCast(raw));
+    spinLock(&socket.cb_lock);
+    defer spinUnlock(&socket.cb_lock);
     socket.on_raw = callback;
     socket.raw_user_data = user_data;
 }
@@ -590,17 +644,14 @@ export fn UDPServer_destroy(handle: ?*anyopaque) void {
     release(server);
 }
 
-export fn UDPServer_bind(
-    handle: ?*anyopaque,
-    ipv4: ?[*:0]const u8,
+fn udpServerBindImpl(
+    server: *CUDPServer,
+    ip_text: [*:0]const u8,
     port: u16,
     on_error: ?SocketOnError,
 ) void {
-    const raw = handle orelse return;
-    const server: *CUDPServer = @ptrCast(@alignCast(raw));
-    const ip_text = if (ipv4) |text| text else "0.0.0.0";
     const address = resolveAddressZ(ip_text, port) orelse {
-        report(on_error, 0, "Invalid address. Address type not supported.");
+        report(on_error, einval, "Invalid address. Address type not supported.");
         return;
     };
     const rc = linux.bind(server.fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in));
@@ -609,13 +660,42 @@ export fn UDPServer_bind(
     }
 }
 
+export fn UDPServer_bind(
+    handle: ?*anyopaque,
+    ipv4: ?[*:0]const u8,
+    port: u16,
+    on_error: ?SocketOnError,
+) void {
+    const raw = handle orelse {
+        report(on_error, einval, "Invalid server or IP address.");
+        return;
+    };
+    const ip_text = ipv4 orelse {
+        report(on_error, einval, "Invalid server or IP address.");
+        return;
+    };
+    const server: *CUDPServer = @ptrCast(@alignCast(raw));
+    udpServerBindImpl(server, ip_text, port, on_error);
+}
+
 export fn UDPServer_bind_port(handle: ?*anyopaque, port: c_int, on_error: ?SocketOnError) void {
-    if (port < 0 or port > 65535) return;
-    UDPServer_bind(handle, null, @intCast(port), on_error);
+    const raw = handle orelse {
+        report(on_error, einval, "Invalid server or port number.");
+        return;
+    };
+    if (port < 0 or port > 65535) {
+        report(on_error, einval, "Invalid server or port number.");
+        return;
+    }
+    const server: *CUDPServer = @ptrCast(@alignCast(raw));
+    udpServerBindImpl(server, "0.0.0.0", @intCast(port), on_error);
 }
 
 export fn UDPServer_set_broadcast(handle: ?*anyopaque, on_error: ?SocketOnError) void {
-    const raw = handle orelse return;
+    const raw = handle orelse {
+        report(on_error, einval, "Invalid server.");
+        return;
+    };
     const server: *CUDPServer = @ptrCast(@alignCast(raw));
     var enabled: c_int = 1;
     const rc = linux.setsockopt(
@@ -635,19 +715,23 @@ export fn UDPServer_set_broadcast(handle: ?*anyopaque, on_error: ?SocketOnError)
 // ---------------------------------------------------------------------------
 
 export fn preStandUp(
-    command: *protocol.RobotCmd,
+    command: ?*protocol.RobotCmd,
     time: f64,
-    data_state: *const protocol.RobotData,
+    data_state: ?*const protocol.RobotData,
 ) void {
-    motion.preStandUp(command, time, data_state);
+    const cmd = command orelse return;
+    const state = data_state orelse return;
+    motion.preStandUp(cmd, time, state);
 }
 
 export fn standUp(
-    command: *protocol.RobotCmd,
+    command: ?*protocol.RobotCmd,
     time: f64,
-    data_state: *const protocol.RobotData,
+    data_state: ?*const protocol.RobotData,
 ) void {
-    motion.standUp(command, time, data_state);
+    const cmd = command orelse return;
+    const state = data_state orelse return;
+    motion.standUp(cmd, time, state);
 }
 
 export fn getInitData(data: protocol.LegData, time: f64) void {
@@ -662,10 +746,13 @@ export fn cubicSpline(
     run_time: f64,
     cycle_time: f64,
     total_time: f64,
-    sub_goal_position: *f64,
-    sub_goal_position_next: *f64,
-    sub_goal_position_next2: *f64,
+    sub_goal_position: ?*f64,
+    sub_goal_position_next: ?*f64,
+    sub_goal_position_next2: ?*f64,
 ) void {
+    const p0 = sub_goal_position orelse return;
+    const p1 = sub_goal_position_next orelse return;
+    const p2 = sub_goal_position_next2 orelse return;
     motion.cubicSpline(
         init_position,
         init_velocity,
@@ -674,31 +761,34 @@ export fn cubicSpline(
         run_time,
         cycle_time,
         total_time,
-        sub_goal_position,
-        sub_goal_position_next,
-        sub_goal_position_next2,
+        p0,
+        p1,
+        p2,
     );
 }
 
 export fn swingToAngle(
-    initial_angle: *const [3]f64,
-    final_angle: *const [3]f64,
+    initial_angle: ?*const [3]f64,
+    final_angle: ?*const [3]f64,
     total_time: f64,
     run_time: f64,
     cycle_time: f64,
     leg: c_int,
-    command: *protocol.RobotCmd,
-    data_state: *const protocol.RobotData,
+    command: ?*protocol.RobotCmd,
+    data_state: ?*const protocol.RobotData,
 ) void {
     _ = data_state;
+    const init_a = initial_angle orelse return;
+    const final_a = final_angle orelse return;
+    const cmd = command orelse return;
     if (leg < 0 or leg > 3) return;
     motion.swingToAngle(
-        initial_angle.*,
-        final_angle.*,
+        init_a.*,
+        final_a.*,
         total_time,
         run_time,
         cycle_time,
         @intCast(leg),
-        command,
+        cmd,
     );
 }

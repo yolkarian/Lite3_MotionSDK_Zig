@@ -18,7 +18,7 @@ typedef void* SenderHandle;
 
 /// @brief Create a Sender object with default IP and port
 /// @return Handle to the created Sender object, or NULL on failure
-SenderHandle Sender_create();
+SenderHandle Sender_create(void);
 
 /// @brief Create a Sender object with specified IP and port
 /// @param[in] ip The IP address to send data to (null-terminated string)

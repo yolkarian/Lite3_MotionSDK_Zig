@@ -45,14 +45,18 @@ pub fn main() !void {
         // Re-read the newest state every tick: the receive thread owns it.
         state = receiver.getState();
 
-        switch (time_tick) {
-            0...999 => sdk.preStandUp(&robot_joint_cmd, now_time, &state),
-            1000 => sdk.getInitData(state.joint_data, now_time),
-            1001...10000 => sdk.standUp(&robot_joint_cmd, now_time, &state),
-            else => {
-                sender.controlGet(.robot);
-                break;
-            },
+        if (time_tick < 1000) {
+            sdk.preStandUp(&robot_joint_cmd, now_time, &state);
+        }
+        if (time_tick == 1000) {
+            sdk.getInitData(state.joint_data, now_time);
+        }
+        if (time_tick >= 1000) {
+            sdk.standUp(&robot_joint_cmd, now_time, &state);
+        }
+        if (time_tick >= 10000) {
+            sender.controlGet(.robot);
+            break;
         }
 
         // Only send after the robot has reported state at least once.
