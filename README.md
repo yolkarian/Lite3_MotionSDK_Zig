@@ -281,6 +281,12 @@ zig-out/bin/lite3_hw_test stage1
 zig-out/bin/lite3_hw_test stage6 --dry-run
 ```
 
+`homing` and `stage5` first smooth-ramp the robot to the folded pre-homing pose
+(at most about 0.8 rad/s peak) when the joints are already calibrated, then
+release control and send `0x31010c05`, so a large starting pose difference does
+not make the homing routine swing the joints fast. Uncalibrated readings skip
+the ramp and home directly.
+
 If you build on macOS, `zig build` skips the Linux-only demo and prints a
 warning; `zig build test` still works.
 

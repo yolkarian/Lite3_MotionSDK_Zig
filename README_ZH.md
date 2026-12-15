@@ -268,6 +268,10 @@ zig-out/bin/lite3_hw_test stage1
 zig-out/bin/lite3_hw_test stage6 --dry-run
 ```
 
+`homing` 和 `stage5` 在关节已校准（读数在限位内）时，会先用平滑轨迹（峰值速度约
+≤0.8 rad/s）把机器人移到折叠的预归零姿态，再释放控制权发送 `0x31010c05`，避免起
+始姿态差异大时归零过程甩动关节过快。读数未校准时跳过预平滑，直接执行归零。
+
 在 macOS 上执行 `zig build` 会跳过仅限 Linux 的 demo 并打印警告；`zig build
 test` 仍然可用。
 

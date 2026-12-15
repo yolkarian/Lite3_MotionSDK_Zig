@@ -8,7 +8,7 @@
 //!   stage2 | safe-zero-torque  [ARMED]     acquire SDK, zero torque 2 s, release
 //!   stage3 | safe-damping      [ARMED]     gentle kd ramp 0 -> 1.5 -> 0, release
 //!   stage4 | safe-hold-pose    [ARMED]     hold current pose q_init with soft kp
-//!   homing | joint-back-zero   [ARMED]     send 0x31010c05, monitor ~7 s
+//!   homing | joint-back-zero   [ARMED]     smooth pre-ramp (if calibrated) then 0x31010c05, monitor ~7 s
 //!   stage5 | stand-cycle       [ARMED]     homing -> all four legs stand -> hold -> damping lie-down
 //!   single-joint               [SUSPENDED] cubicSpline nudge on one joint
 //!   stage6 | stand-up          [SUSPENDED or --dry-run] full stand-up sequence
@@ -29,6 +29,18 @@ const joint_names = [3][]const u8{ "HipX", "HipY", "Knee" };
 const joint_pos_lower = protocol.joint_pos_lower;
 const joint_pos_upper = protocol.joint_pos_upper;
 const joint_pos_margin: f32 = 0.10;
+
+// Pre-homing folded pose (resting against the hip/knee stops, so it is
+// mechanically stable even when damping/zero-torque is applied). Moving there
+// first with a smooth trajectory avoids the fast swing that 0x31010c05 causes
+// when the robot starts far away.
+const pre_homing_pose = [12]f32{
+    0.07,  -3.49, 2.74,
+    -0.07, -3.49, 2.74,
+    0.07,  -3.49, 2.74,
+    -0.07, -3.49, 2.74,
+};
+const pre_homing_max_speed: f32 = 0.8; // rad/s peak of the cubic ramp
 
 var g_stop_requested = std.atomic.Value(bool).init(false);
 var g_rx_count = std.atomic.Value(u64).init(0);
@@ -118,7 +130,7 @@ fn printUsage() void {
         \\  stage2 | safe-zero-torque  [ARMED]     controlGet(.sdk) -> zero torque -> controlGet(.robot)
         \\  stage3 | safe-damping      [ARMED]     pure kd ramp 0 -> 1.5 -> 0 -> controlGet(.robot)
         \\  stage4 | safe-hold-pose    [ARMED]     hold current pose q_init with gentle kp ramp
-        \\  homing | joint-back-zero   [ARMED]     send 0x31010c05 (AllJointBackZero), monitor 7 s
+        \\  homing | joint-back-zero   [ARMED]     smooth pre-ramp to folded pose (if calibrated), then 0x31010c05, monitor ~7 s
         \\  stage5 | stand-cycle       [ARMED]     homing -> idle -> Lite3_rl_deploy stand (0,-0.8,1.6) -> hold -> damping lie-down
         \\  single-joint               [SUSPENDED] cubicSpline out-and-back on one joint
         \\  stage6 | stand-up          [SUSPENDED or --dry-run] SDK motionexample stand-up sequence
@@ -433,6 +445,160 @@ fn safeRelease(sender: *sdk.Sender) void {
     std.debug.print("Releasing control -> controlGet(.robot) [damping kd=5.0 for 2 s, then 0x113]...\n", .{});
     sender.controlGet(.robot);
     std.debug.print("Control released to onboard controller.\n", .{});
+}
+
+/// Smoothly moves the robot from its current calibrated pose to the folded
+/// pre-homing pose before `0x31010c05`, so homing never swings the joints fast
+/// when the starting pose is far away. Ends by releasing control to the robot
+/// (`controlGet(.robot)`), ready for `allJointBackZero()`.
+fn gentlePreHomingRamp(
+    sender: *sdk.Sender,
+    receiver: *sdk.Receiver,
+    timer: *sdk.Timer,
+) !void {
+    const start = receiver.getState();
+    var max_delta: f32 = 0;
+    for (0..12) |i| {
+        max_delta = @max(max_delta, @abs(pre_homing_pose[i] - start.joint_data.joint_data[i].position));
+    }
+    if (max_delta < 0.05) {
+        std.debug.print("Pre-homing: already folded (max |dq|={d:.3} rad), skipping ramp.\n", .{max_delta});
+        return;
+    }
+
+    // Cubic trajectory with zero end velocities: peak speed = 1.5 * delta / duration.
+    const duration = @max(0.8, 1.5 * max_delta / pre_homing_max_speed);
+    const ramp_ticks: usize = @intFromFloat(@ceil(duration * 1000.0));
+    const hold_ticks: usize = 300;
+
+    const limits = SafetyLimits{
+        .max_cmd_kp = 65.0,
+        .max_cmd_kd = 3.0,
+        .max_cmd_torque = 0.0,
+        .max_joint_vel = 8.0,
+        .max_joint_torque_obs = 20.0,
+        .max_track_error = 0.75,
+    };
+
+    std.debug.print(
+        "Pre-homing safe ramp: max |dq|={d:.3} rad over {d:.1} s (peak speed <= {d:.2} rad/s, kp=60 kd=2.0)\n",
+        .{ max_delta, duration, pre_homing_max_speed },
+    );
+
+    var start_pos: [12]f32 = undefined;
+    var start_vel: [12]f32 = undefined;
+    for (0..12) |i| {
+        start_pos[i] = start.joint_data.joint_data[i].position;
+        start_vel[i] = 0.0;
+    }
+
+    sender.controlGet(.sdk);
+    errdefer safeRelease(sender);
+
+    var max_err: f32 = 0;
+    var max_vel_obs: f32 = 0;
+    var max_tor: f32 = 0;
+
+    for (0..ramp_ticks + hold_ticks) |tick| {
+        if (g_stop_requested.load(.acquire)) return error.Aborted;
+        timer.wait();
+        const st = receiver.getState();
+        if (@abs(st.imu.angleRoll()) > 30.0 or @abs(st.imu.anglePitch()) > 45.0) {
+            std.debug.print(
+                "POSTURE GUARD during pre-homing ramp: rpy=({d:.1}, {d:.1}) deg -> aborting to damping\n",
+                .{ st.imu.angleRoll(), st.imu.anglePitch() },
+            );
+            return error.PostureUnsafe;
+        }
+
+        const elapsed: f32 = @as(f32, @floatFromInt(tick)) * 0.001;
+        var cmd = std.mem.zeroes(protocol.RobotCmd);
+        for (0..12) |i| {
+            const pos = if (tick < ramp_ticks)
+                cubicPosF32(start_pos[i], start_vel[i], pre_homing_pose[i], 0.0, elapsed, duration)
+            else
+                pre_homing_pose[i];
+            const vel = if (tick < ramp_ticks)
+                cubicVelF32(start_pos[i], start_vel[i], pre_homing_pose[i], 0.0, elapsed, duration)
+            else
+                0.0;
+            cmd.joint_cmd[i] = .{
+                .position = pos,
+                .velocity = vel,
+                .torque = 0.0,
+                .kp = 60.0,
+                .kd = 2.0,
+            };
+        }
+        try validateCommand(&cmd, limits);
+        try checkRuntimeSafety(&st, &cmd, limits);
+        sender.sendCmd(&cmd);
+
+        for (0..12) |i| {
+            max_err = @max(max_err, @abs(cmd.joint_cmd[i].position - st.joint_data.joint_data[i].position));
+            max_vel_obs = @max(max_vel_obs, @abs(st.joint_data.joint_data[i].velocity));
+            max_tor = @max(max_tor, @abs(st.joint_data.joint_data[i].torque));
+        }
+    }
+
+    std.debug.print(
+        "Pre-homing ramp done: max track err={d:.3} rad, max |vel|={d:.3} rad/s, max |tor|={d:.3} Nm\n",
+        .{ max_err, max_vel_obs, max_tor },
+    );
+
+    // Hand control back to the robot without the 2 s damping phase of
+    // `controlGet(.robot)`: the legs already rest against the folded stops, and
+    // damping would delay the robot's readiness for `0x31010c05`.
+    sender.setCmd(protocol.cmd_release_control, 0);
+    std.debug.print("Control released to onboard controller (0x113).\n", .{});
+    sleepMs(100);
+}
+
+fn verifyFoldedHome(state: *const protocol.RobotData) !void {
+    var max_err: f32 = 0;
+    for (0..12) |i| {
+        max_err = @max(max_err, @abs(state.joint_data.joint_data[i].position - pre_homing_pose[i]));
+    }
+    if (max_err > 0.3) {
+        std.debug.print(
+            "FAIL homing: pose not at folded home (max |q - home|={d:.3} rad); homing was incomplete\n",
+            .{max_err},
+        );
+        printRobotState(state);
+        return error.HomingIncomplete;
+    }
+}
+
+/// Monitors `0x31010c05` homing telemetry at 10 Hz and prints progress.
+fn monitorHoming(
+    receiver: *sdk.Receiver,
+    duration_s: f64,
+    before: *const protocol.RobotData,
+) !f32 {
+    var timer = try sdk.Timer.init(100);
+    const steps: usize = @intFromFloat(@max(10.0, duration_s * 10.0));
+    var max_delta: f32 = 0;
+
+    for (0..steps) |step| {
+        if (g_stop_requested.load(.acquire)) return error.Aborted;
+        timer.wait();
+        const st = receiver.getState();
+        try checkStateFinite(&st);
+        for (0..12) |i| {
+            max_delta = @max(max_delta, @abs(st.joint_data.joint_data[i].position - before.joint_data.joint_data[i].position));
+        }
+        if ((step + 1) % 10 == 0) {
+            std.debug.print("  t={d:.1}s tick={d} max |dq|={d:.3} rad FL=({d:.3},{d:.3},{d:.3})\n", .{
+                @as(f64, @floatFromInt(step + 1)) * 0.1,
+                st.tick,
+                max_delta,
+                st.joint_data.flLeg()[0].position,
+                st.joint_data.flLeg()[1].position,
+                st.joint_data.flLeg()[2].position,
+            });
+        }
+    }
+    return max_delta;
 }
 
 // ---------------------------------------------------------------------------
@@ -811,32 +977,17 @@ fn runHoming(cfg: Config) !void {
     var sender = try sdk.Sender.init(cfg.ip, cfg.port);
     defer sender.deinit();
 
+    var timer = try sdk.Timer.init(1);
+    if (checkJointLimits(&before) == 0) {
+        try gentlePreHomingRamp(&sender, &receiver, &timer);
+    } else {
+        std.debug.print("Pre-homing: joints outside calibrated range; skipping ramp (encoder readings unreliable)\n", .{});
+    }
+
     std.debug.print("Sending AllJointBackZero (0x31010c05)...\n", .{});
     sender.allJointBackZero();
-
-    var timer = try sdk.Timer.init(100);
-    const steps: usize = @intFromFloat(@max(10.0, duration_s * 10.0));
-    var max_delta: f32 = 0;
-
-    for (0..steps) |step| {
-        if (g_stop_requested.load(.acquire)) break;
-        timer.wait();
-        const st = receiver.getState();
-        try checkStateFinite(&st);
-        for (0..12) |i| {
-            max_delta = @max(max_delta, @abs(st.joint_data.joint_data[i].position - before.joint_data.joint_data[i].position));
-        }
-        if ((step + 1) % 10 == 0) {
-            std.debug.print("  t={d:.1}s tick={d} max |dq|={d:.3} rad FL=({d:.3},{d:.3},{d:.3})\n", .{
-                @as(f64, @floatFromInt(step + 1)) * 0.1,
-                st.tick,
-                max_delta,
-                st.joint_data.flLeg()[0].position,
-                st.joint_data.flLeg()[1].position,
-                st.joint_data.flLeg()[2].position,
-            });
-        }
-    }
+    const homing_start = receiver.getState();
+    const max_delta = try monitorHoming(&receiver, duration_s, &homing_start);
 
     const after = receiver.getState();
     std.debug.print("Post-homing state:\n", .{});
@@ -846,6 +997,7 @@ fn runHoming(cfg: Config) !void {
         std.debug.print("FAIL homing: {d} joint(s) still outside calibrated range.\n", .{remaining});
         return error.HomingIncomplete;
     }
+    try verifyFoldedHome(&after);
     try failIfAborted();
     std.debug.print("PASS homing (all 12 joints calibrated, max observed delta={d:.3} rad)\n", .{max_delta});
 }
@@ -921,11 +1073,10 @@ fn runStandCycle(cfg: Config) !void {
     var sender = try sdk.Sender.init(cfg.ip, cfg.port);
     defer sender.deinit();
 
-    // 1. Homing calibration + acquire SDK control (identical to Lite3_rl_deploy HardwareInterface.init/start).
-    std.debug.print("[1/5] Running robotStateInit() (0x31010c05 homing + 7 s + 0x114 x2)...\n", .{});
-    sender.robotStateInit();
-    sender.controlGet(.sdk);
-    defer safeRelease(&sender);
+    // 1. Smooth pre-homing ramp (when calibrated), then homing calibration + acquire SDK control
+    //    (same end state as Lite3_rl_deploy HardwareInterface.init/start).
+    std.debug.print("[1/5] Homing: pre-ramp (calibrated) -> AllJointBackZero (0x31010c05) + 7 s -> 0x114 x2...\n", .{});
+    var timer = try sdk.Timer.init(1);
 
     const limits = SafetyLimits{
         .max_cmd_kp = 105.0,
@@ -935,7 +1086,24 @@ fn runStandCycle(cfg: Config) !void {
         .max_joint_torque_obs = 35.0,
     };
 
-    var timer = try sdk.Timer.init(1);
+    const initial_state = receiver.getState();
+    const initial_cal = checkJointLimits(&initial_state);
+    if (initial_cal == 0) {
+        try gentlePreHomingRamp(&sender, &receiver, &timer);
+    } else {
+        std.debug.print("Pre-homing: {d} joint(s) outside calibrated range; skipping ramp\n", .{initial_cal});
+    }
+
+    sender.allJointBackZero();
+    const homing_start = receiver.getState();
+    _ = try monitorHoming(&receiver, 7.0, &homing_start);
+    const homed_state = receiver.getState();
+    try verifyFoldedHome(&homed_state);
+
+    sender.controlGet(.sdk);
+    sender.controlGet(.sdk);
+    defer safeRelease(&sender);
+
     const zero_cmd = std.mem.zeroes(protocol.RobotCmd);
 
     // 2. Idle phase (1.5 s): keep streaming zeroCommand at 1 kHz, confirm joints calibrated.
