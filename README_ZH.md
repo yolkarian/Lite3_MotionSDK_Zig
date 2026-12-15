@@ -1,23 +1,27 @@
-# 绝影 Lite3 Motion SDK（官方 `.so`，Zig 0.17）
+# 绝影 Lite3 Motion SDK（纯 Zig，Zig 0.17）
 
 [English](./README.md)
 
 <img src="./img/testFlow.png"/>
 
-这是云深处（DeepRobotics）绝影 Lite3 Motion SDK 官方动态库的 Zig 绑定。
+这是对云深处（DeepRobotics）绝影 Lite3 Motion SDK 的纯 Zig 重写。
 
-本分支**只链接官方的** `libdeeprobotics_legged_sdk_{x86_64,aarch64}.so`。旧版本
-里手写的 C ABI wrapper（`libdeeprobotics_legged_wrapped_sdk_*.so`）已经删除。
-Zig 侧通过 Itanium C++ ABI 的符号名直接调用厂商的 C++ 方法，不需要 C++ 编译
-器，也不需要 wrapper 源码。
+旧版本用一层手写 C ABI shim 包装预编译的 C++ 动态库，再把 C 头文件翻译成
+Zig，整个链路有四层、每种架构两个二进制 blob，并且依赖 libstdc++。本版本把
+这些全部删除：
 
-同一仓库的 `pure-zig` 分支更进一步，直接用 Zig 实现 UDP 协议，连官方 `.so`
-也不需要。
+- 不再需要 `libdeeprobotics_legged_sdk_*.so`；
+- 不再需要 `libdeeprobotics_legged_wrapped_sdk_*.so`；
+- 没有 C/C++ 源码、没有 Eigen、没有 `translate-c`；
+- demo 不链接 libc：单个静态链接二进制；
+- 只有一个 Zig 模块，类型是原生 Zig 类型；另提供可选的 C ABI 库。
+
+通信协议是从厂商二进制中逆向出来的（见[协议](#7-协议)），并非云深处官方实现。
 
 > **上游状态：** 云深处现在推荐使用
 > [rl_training](https://github.com/DeepRoboticsLab/rl_training) 和
 > [Lite3_rl_deploy](https://github.com/DeepRoboticsLab/Lite3_rl_deploy)。
-> 本仓库仍然是旧版 MotionSDK 的 Zig 绑定。
+> 本仓库仍然是旧版 MotionSDK 的纯 Zig 实现。
 
 > **安全提示：** 关节级控制可能让机器人意外运动。首次运行请把机器人吊在测试
 > 架上，人员保持 5 m 以上距离，先确认通信正常，并随时准备急停或在机器人上
@@ -26,14 +30,16 @@ Zig 侧通过 Itanium C++ ABI 的符号名直接调用厂商的 C++ 方法，不
 ## 1 当前状态
 
 - 构建系统：Zig build，已用 Zig `0.17.1` 验证。
-- 支持目标：`x86_64-linux-gnu` 和 `aarch64-linux-gnu`。官方库基于 glibc，
-  因此目标 ABI 必须是 `gnu`。
+- 支持目标：`x86_64-linux` 和 `aarch64-linux`（glibc 或 musl 均可；二进制使用
+  原始系统调用，不链接 libc）。
 - 产物：
   - `zig-out/bin/Lite_motion_demo` —— 起立 demo；
-  - `zig-out/bin/lite3_loopback_test` —— 不需要机器人的绑定测试；
-  - `zig-out/lib/libdeeprobotics_legged_sdk_<arch>.so` —— 官方动态库。
-- 数据类型和运动辅助函数的主机单元测试：`zig build test`。
-- 没有 wrapper `.so`、没有 C/C++ 源码、没有 `translate-c`、没有 Eigen。
+  - `zig-out/bin/lite3_loopback_test` —— 不需要机器人的传输层测试；
+  - `zig-out/bin/lite3_hw_test` —— 分级实机测试工具（`stage0`..`stage6`、`homing`、`single-joint`；`stage5` 为四腿完整站立循环）；
+  - `zig-out/lib/liblite3_motion_sdk.a` —— 可选的 C ABI 库；
+  - `zig-out/include/` —— C ABI 库的头文件。
+- 单元测试在构建主机上运行：`zig build test`。
+- 上游 C++ SDK 及其头文件已不再包含在本仓库中。
 
 ## 2 MotionSDK 控制模型
 
@@ -71,18 +77,20 @@ T = kp * (pos_goal - pos_real) + kd * (vel_goal - vel_real) + torque_ff
 ## 3 仓库结构
 
 ```text
-src/types.zig            厂商 ABI 使用的 RobotCmd / RobotData 布局
-src/vendor.zig           直接 C++ ABI 绑定：Sender 和 Receiver
-src/timer.zig           单调 1 kHz 定时器（纯 Zig）
-src/motion.zig           起立辅助函数（纯 Zig 移植）
+src/protocol.zig         通信类型、帧编解码、命令码
+src/sdk.zig              Sender、Receiver、Timer（Linux 原始系统调用）
+src/motion.zig           起立 demo 辅助函数的纯 Zig 移植
+src/c_api.zig            C ABI 导出（Sender_*、Receiver_*、UDPSocket_* 等）
 src/lite3_motion_sdk.zig 对外 Zig 模块
 src/main.zig             起立 demo
-src/loopback_test.zig    Linux 绑定测试，不需要机器人
-src/tests.zig            布局与运动学的主机单元测试
-lib/libdeeprobotics_legged_sdk_x86_64.so
-lib/libdeeprobotics_legged_sdk_aarch64.so
-build.zig
-build.zig.zon
+src/loopback_test.zig    Linux 传输层测试，不需要机器人
+src/hw_test.zig          分级实机验证工具（stage0..stage6、homing、single-joint）
+src/tests.zig            协议与运动学的主机单元测试
+include/lite3_motion_sdk.h C 伞形头文件（兼容旧 wrapper）
+include/wrapped/*.h      C ABI 声明
+tests/c_api_test.c       C ABI 测试程序
+build.zig                Zig 构建脚本
+build.zig.zon            Zig 包清单
 img/                     README 图片
 ```
 
@@ -94,12 +102,12 @@ img/                     README 图片
   zig version
   ```
 
-- 与官方库匹配的 Linux 目标：
+- 与运行环境匹配的 Linux 目标：
   - 开发 PC：通常是 `x86_64`；
   - Lite3 运动主机：`aarch64`。
-- 运行时需要 glibc 和 `libstdc++.so.6`。官方 `.so` 本身依赖它们，因此能跑
-  DeepRobotics 官方 demo 的系统就能跑本版本。
-- 构建时不需要 C++ 编译器、SDK 头文件或 wrapper 库。
+- 目标机不需要 SDK `.so`，也不需要 C/C++ 工具链。
+- 可选 C ABI 需要 C 编译器、libc 和 pthread。Zig demo 仍然不链接 libc；只有
+  `liblite3_motion_sdk.a` 使用 libc/pthread。
 
 ## 5 机器人网络配置
 
@@ -144,6 +152,9 @@ local_port = 43893
 - demo 运行在机器人运动主机上时，设为运动主机 IP（`192.168.1.120` 或
   `192.168.2.1`）；
 - demo 运行在开发 PC 上时，设为开发 PC 的静态 IP。
+
+`target_port` 必须保持 `43897`，`local_port` 必须保持 `43893`。这两个值已经
+编译进 `src/protocol.zig`。
 
 ### 5.4 旧版运动程序中的机器人型号参数
 
@@ -198,77 +209,116 @@ zig build -Dtarget=aarch64-linux-gnu --summary all
 zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseFast --summary all
 ```
 
-安装产物：
+产物位于 `zig-out/`：
 
 ```text
 zig-out/bin/Lite_motion_demo
-zig-out/lib/libdeeprobotics_legged_sdk_<arch>.so
 ```
 
-可执行文件带有 `$ORIGIN/../lib` runpath，因此整体复制 `zig-out` 后 `bin/` 和
-`lib/` 的相对布局可以直接工作。官方 `.so` 是运行时依赖，没有额外的 wrapper
-库需要安装。
+二进制是静态链接的。复制到目标机即可运行，不需要设置 `LD_LIBRARY_PATH`，也
+不需要附带任何 `.so`。
 
-运行主机单元测试：
+运行主机单元测试（不需要 Linux 目标）：
 
 ```bash
 zig build test --summary all
 ```
 
-构建并运行绑定测试（在任意 Linux 主机上）：
+构建 C ABI 库、头文件和测试：
+
+```bash
+zig build c-test -Dtarget=x86_64-linux-gnu
+```
+
+安装产物：
+
+```text
+zig-out/lib/liblite3_motion_sdk.a
+zig-out/include/lite3_motion_sdk.h
+zig-out/include/wrapped/*.h
+zig-out/bin/lite3_c_api_test
+```
+
+在 Linux 主机上运行 C 测试：
+
+```bash
+zig-out/bin/lite3_c_api_test
+```
+
+从 C 链接：
+
+```bash
+cc -std=c11 -I zig-out/include -I zig-out/include/wrapped \
+   app.c zig-out/lib/liblite3_motion_sdk.a -lpthread -Wl,-z,noexecstack -o app
+```
+
+构建传输层测试（在任意 Linux 主机上运行）：
 
 ```bash
 zig build loopback -Dtarget=x86_64-linux-gnu
 zig-out/bin/lite3_loopback_test
 ```
 
-loopback 测试会检查：
+构建分级实机测试工具（连接实机时先从只读的 `stage0` / `stage1` 开始，再逐步解锁）：
 
-- 厂商 `Sender::SendCmd` 生成的帧；
-- 厂商的零长度控制命令；
-- `Receiver` 构造、状态解析和 `GetState`；
-- 1 kHz 定时器。
-
-在 macOS 上执行 `zig build` 会跳过仅限 Linux 的产物并打印警告；`zig build
-test` 仍然可用。
-
-## 7 厂商绑定是怎么做的
-
-`libdeeprobotics_legged_sdk_*.so` 只导出 C++ 符号。`src/vendor.zig` 按 Itanium
-ABI 符号名声明方法，例如：
-
-```zig
-extern fn @"_ZN6Sender7SendCmdER8RobotCmd"(self: *anyopaque, cmd: *const RobotCmd) void;
-extern fn @"_ZN8Receiver8GetStateEv"(self: *anyopaque) *const RobotData;
+```bash
+zig build hw-test -Dtarget=x86_64-linux-gnu
+zig-out/bin/lite3_hw_test stage0
+zig-out/bin/lite3_hw_test stage1
+zig-out/bin/lite3_hw_test stage6 --dry-run
 ```
 
-对象在按 16 字节对齐的字节缓冲区里构造，大小和字段偏移来自随仓库发布的官方
-二进制：
+`homing` 和 `stage5` 在关节已校准（读数在限位内）时，会先用平滑轨迹（峰值速度约
+≤0.8 rad/s）把机器人移到折叠的预归零姿态，再释放控制权发送 `0x31010c05`，避免起
+始姿态差异大时归零过程甩动关节过快。读数未校准时跳过预平滑，直接执行归零。
 
-| 对象 | 大小 | 说明 |
+在 macOS 上执行 `zig build` 会跳过仅限 Linux 的 demo 并打印警告；`zig build
+test` 仍然可用。
+
+## 7 协议
+
+每个 UDP 数据报由 12 字节小端帧头和可选 payload 组成：
+
+| 偏移 | 类型 | 含义 |
 | :-- | :-- | :-- |
-| `Sender` | 248 字节 | 偏移 0 是 `RobotCmd`，偏移 240 是 `UDPSocket*` |
-| `Receiver` | 368 字节 | 偏移 0 是 `RobotData`，偏移 336 是 `std::function` 回调 |
-| `UDPSocket` | 104 字节 | 偏移 12 是 `sockaddr_in`，偏移 32 是 fd |
+| 0 | `u32` | 命令码 |
+| 4 | `u32` | 单值（`type = 0`）或 payload 长度（`type = 1`） |
+| 8 | `u8` | 类型：`0` 单值，`1` 参数块 |
+| 9 | 3 字节 | 消息计数；厂商始终发送 `0` |
+| 12 | 字节 | payload |
 
-绑定层处理的厂商怪癖：
+本 SDK 使用的命令：
 
-1. 默认构造函数 `Sender()` 连接的是 `192.168.1.120:43897`，而官方 demo 的
-   双参数构造函数用的是 `43893`。构造双参数版本需要 libstdc++ 的
-   `std::string`，因此绑定层使用默认构造函数，改写 `UDPSocket::address` 后
-   重新 `connect()` 到请求的地址。
-2. 官方库里的 `Sender::SetCmd(code, value)` 是坏的：`value` 非零时 `CmdDone`
-   会从空指针拷贝并崩溃。本绑定不暴露 `SetCmd`。
-3. 零长度命令（`0x113`、`0x114`、`0x31010c05`）由厂商发送为单值帧
-   （`type = 0`、`value = 0`、共 12 字节），不是空参数帧。
-4. `Receiver` 的构造函数已经启动接收线程并绑定 `0.0.0.0:43897`，不要再调用
-   `StartWork()`。
-5. 注册回调需要 `std::function<void(int)>`，没有 libstdc++ 内部实现无法构造。
-   demo 改为轮询 IMU 时间戳；`Receiver.snapshot()` 在拷贝期间 `tick` 变化时
-   会自动重试。
+| 命令码 | 方向 | payload | 含义 |
+| :-- | :-- | :-- | :-- |
+| `0x0906` | 机器人 → 主机 | 336 字节 `RobotData` | 状态更新 |
+| `0x111` | 主机 → 机器人 | 240 字节 `RobotCmd` | 关节命令 |
+| `0x113` | 主机 → 机器人 | 无（单值 0） | 把控制权交还机器人 |
+| `0x114` | 主机 → 机器人 | 无（单值 0） | SDK 获取控制权 |
+| `0x31010c05` | 主机 → 机器人 | 无（单值 0） | 所有关节回到零位 |
 
-随仓库发布的 x86_64 和 aarch64 动态库与当前上游 `main` 分支的 SHA-256 完全
-一致，因此这些 ABI 常量仍然有效。DeepRobotics 发布新 SDK 时需要重新核对。
+端口：
+
+- 主机在 UDP `43897` 接收状态（绑定 `0.0.0.0`）；
+- 机器人在 UDP `43893` 接收命令；
+- 默认机器人地址：`192.168.1.120`。
+
+payload 就是原 SDK 的 C 结构体原始布局。`src/protocol.zig` 在编译期断言了
+它们的大小和偏移：
+
+```zig
+RobotCmd  = 240 字节   （12 × JointCmd，每个 20 字节）
+RobotData = 336 字节   （tick + imu + 12 × JointData + 12 × f64 接触力）
+```
+
+厂商的 `Sender::CmdDone` 在非零单值命令上有 bug：`Sender::SetCmd(code, value)`
+传入空参数指针，但 `CmdDone` 仍然从中拷贝 `value` 字节导致段错误。本实现修复了
+该问题，始终只发送 12 字节单值帧。
+
+`controlGet(.robot)` 与厂商行为一致：先下发阻尼保护命令（12 个关节 `kd = 5.0`，
+其余字段为 `0`），等待 2 秒后再发送 `0x113`（`type = 0`、`value = 0`）。
+
+协议来自对厂商二进制的逆向，正式使用前请先在吊起的机器人上验证。
 
 ## 8 运行
 
@@ -278,21 +328,20 @@ extern fn @"_ZN8Receiver8GetStateEv"(self: *anyopaque) *const RobotData;
 zig build run -Dtarget=x86_64-linux-gnu
 ```
 
-或把安装好的 `bin/` 和 `lib/` 复制到目标机：
+或把产物复制到目标机：
 
 ```bash
-scp -r zig-out <user>@<motion_host>:~/lite3-sdk
-ssh <user>@<motion_host> '~/lite3-sdk/bin/Lite_motion_demo'
+scp zig-out/bin/Lite_motion_demo <user>@<motion_host>:~/
+ssh <user>@<motion_host> '~/Lite_motion_demo'
 ```
 
 首次运行请保持机器人吊起。demo 会接管控制权，在几秒内把关节移动到起立姿态，
 保持一段时间后交还控制权。
 
-如需修改机器人地址：
+如需修改机器人地址，改 `Sender.init(ip, port)` 的两个参数：
 
 ```zig
-var sender: sdk.Sender = undefined;
-try sender.init("192.168.1.120", 43893);
+var sender = try sdk.Sender.init("192.168.1.120", 43893);
 ```
 
 ## 9 通信检查与排查
@@ -309,10 +358,11 @@ MotionSDK 使用 UDP：
 3. SSH 到运动主机，再 ping 开发主机静态 IP。
 4. 使用虚拟机时，改为桥接网络并配置静态 IP。
 5. 确认 `~/jy_exe/conf/network.toml` 指向 demo 所在主机。
-6. 在 Linux 主机上运行 `zig-out/bin/lite3_loopback_test`，不接机器人验证绑定。
-7. 检查命令发送时，先只发安全命令。
+6. 在 Linux 主机上运行 `zig-out/bin/lite3_loopback_test`，不接机器人验证传输层。
+7. 检查命令发送时，先只发安全命令。如果机器人能回零，说明 SDK 到机器人的命令
+   通路正常。
 
-运动主体上的抓包示例：
+运动主机上的抓包示例：
 
 ```bash
 # demo 运行在机器人运动主机上
@@ -353,54 +403,89 @@ const sdk = @import("lite3_motion_sdk");
 ### 10.1 Sender
 
 ```zig
-var sender: sdk.Sender = undefined;
-try sender.init("192.168.1.120", 43893);
+var sender = try sdk.Sender.init("192.168.1.120", 43893);
 defer sender.deinit();
 
-sender.sendCmd(&robot_cmd);          // 240 字节 RobotCmd
-sender.robotStateInit();             // 关节回零并获取控制权（阻塞 7 秒）
-sender.allJointBackZero();           // 0x31010c05
-sender.controlGet(.robot);           // 交还控制权（阻塞 2 秒）
-sender.controlGet(.sdk);             // 获取控制权
+sender.sendCmd(&robot_cmd);                         // 0x111 + 240 字节 payload，位置会被限位 clip
+sender.robotStateInit();                            // 关节回零并获取控制权
+sender.allJointBackZero();                          // 0x31010c05
+sender.controlGet(.robot);                          // 0x113，交还控制权
+sender.controlGet(.sdk);                            // 0x114，获取控制权
+sender.setCmd(code, value);                         // 任意单值命令
 ```
 
-`robotStateInit()` 会阻塞约 7 秒，`controlGet(.robot)` 会阻塞约 2 秒，与官方库
-一致。
+`robotStateInit()` 会阻塞约 7 秒；`controlGet(.robot)` 会先下发阻尼保护
+（12 个关节 `kd = 5.0`）并阻塞约 2 秒后再交还控制权，与厂商库一致。
+
+`sendCmd()`（以及 C 接口 `Sender_sendCmd`）会对 `kp != 0` 的关节把 `position`
+目标 clip 到 Lite3 关节限位 `sdk.joint_pos_lower` / `sdk.joint_pos_upper`（HipX
+`[-0.530, 0.530]`、HipY `[-3.500, 0.320]`、Knee `[0.349, 2.800]` rad，取自
+Lite3_rl_deploy）。`kp == 0` 的关节（零力矩、纯阻尼、速度或纯力矩控制）以及增
+益、速度和力矩原样下发，SDK 不做其他命令检查。`controlGet(.robot)` 的阻尼帧
+不经过 clip，与厂商库逐字节一致。
+
+限位 clip 默认开启，是每个 `Sender` 自己的设置项，厂商风格的调用方式保持不变：
+
+```zig
+sender.clip_joint_limits = false;                   // 位置目标原样下发
+```
+
+C 接口：`Sender_setJointLimitClip(sender, false)`。
 
 ### 10.2 Receiver
 
 ```zig
-var receiver: sdk.Receiver = undefined;
-receiver.init();                     // 启动线程并绑定 0.0.0.0:43897
+var receiver = try sdk.Receiver.init();             // 绑定 0.0.0.0:43897
+defer receiver.deinit();
 
-const state_ptr = receiver.getState();   // 厂商持有的指针
-const copy = receiver.snapshot();        // 重试拷贝，tick 变化时不会撕裂
+receiver.registerCallback(onUpdate, user_data);     // start() 前后、回调内部都可以注册
+try receiver.start();
+
+const state = receiver.getState();                  // 336 字节拷贝，无数据竞争
 ```
 
-没有回调 API：没有 libstdc++ 内部实现无法构造 `std::function`。检测状态更新
-请像 demo 一样轮询 IMU 时间戳或 `tick`。
+测试或自定义端口可使用 `Receiver.initOn(ip, port)` 和 `receiver.boundPort()`。
+
+回调在接收线程上运行，收到 `0x0906` 时触发：
+
+```zig
+fn onUpdate(code: u32, user_data: ?*anyopaque) void { ... }
+```
+
+`registerCallback` 返回后，旧回调已不在执行，也不会再被调用，其 `user_data`
+可以安全释放。
+
+`getState()` 返回值而不是指针，每个控制周期都要重新读取。
+
+接收 socket 遇到不可恢复的错误时，接收线程会输出
+`Lite3 receive thread stopped: <errno>` 并退出；临时错误会重试。此时
+`RobotData.tick` 不再增长。
 
 ### 10.3 Timer
 
 ```zig
-var timer = try sdk.Timer.init(1);   // 周期单位 ms（>= 1）
+var timer = try sdk.Timer.init(1);                  // 周期单位 ms（>= 1）
 const start = timer.currentTime();
 
 while (true) {
-    timer.wait();                    // 阻塞到下一个 tick
+    timer.wait();                                   // 阻塞到下一个 tick
     const now = timer.intervalTime(start);
     _ = now;
 }
 ```
 
+`wait()` 使用 `CLOCK_MONOTONIC` 绝对时间休眠，并一次性清掉错过的周期（与 Linux
+`timerfd` 一致），`robotStateInit()` 等长阻塞调用后不会出现补发爆发。
+
 ### 10.4 类型
 
-- `RobotCmd` 包含 12 个 `JointCmd`。
+- `RobotCmd` 包含 12 个 `JointCmd`（提供 `flLeg()` / `frLeg()` / `hlLeg()` / `hrLeg()`）。
 - `JointCmd` 字段：`position`、`velocity`、`torque`、`kp`、`kd`。
 - `RobotData` 包含 `tick`、`imu`、`joint_data`、`contact_force`。
 - 腿顺序：`FL`、`FR`、`HL`、`HR`。
 - 每条腿的关节顺序：`HipX`、`HipY`、`Knee`。
-- `ImuData.buffer_float`：角度、角速度、加速度（9 个 float）。
+- `ImuData` 提供 `buffer_float` 以及 `angleRoll()` / `anglePitch()` /
+  `angleYaw()`、`angularVelocity*()`、`accX()` / `accY()` / `accZ()`。
 
 ### 10.5 运动辅助函数
 
@@ -417,13 +502,15 @@ sdk.cubicSpline(init_pos, init_vel, goal_pos, goal_vel,
 
 <img src="./img/demoFlow.png"/>
 
-1. 构造 `Receiver`；厂商线程启动并绑定 `43897`。
-2. 构造 `Sender` 并连接到运动主机。
-3. 启动 1 ms 定时器。
+demo 的流程：
+
+1. 创建 `Sender`、`Receiver` 和 `Timer`。
+2. 注册接收回调，用于检测机器人状态更新（`0x0906`）。
+3. 启动接收线程并初始化 1 ms 定时器。
 4. 调用 `robotStateInit()` 让关节回零并获取控制权。
 5. 用 `getInitData()` 记录初始关节数据。
 6. 用 `preStandUp()` 和 `standUp()` 生成命令。
-7. 只有在看到机器人状态更新后才发送命令。
+7. 只有在收到新的机器人数据后才发送命令。
 8. 用 `controlGet(.robot)` 交还控制权。
 
 ## 12 在其他 Zig 包中使用
@@ -465,7 +552,6 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .link_libc = true,
             .imports = &.{
                 .{
                     .name = "lite3_motion_sdk",
@@ -475,34 +561,78 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
-
-    // 把匹配架构的官方库安装到可执行文件旁边。
-    const suffix = switch (target.result.cpu.arch) {
-        .x86_64 => "x86_64",
-        .aarch64 => "aarch64",
-        else => @panic("unsupported target"),
-    };
-    const lib_name = b.fmt("libdeeprobotics_legged_sdk_{s}.so", .{suffix});
-    const install_lib = b.addInstallFile(
-        sdk_dep.path(b.fmt("lib/{s}", .{lib_name})),
-        b.fmt("lib/{s}", .{lib_name}),
-    );
-    b.getInstallStep().dependOn(&install_lib.step);
 }
 ```
 
-模块已经带有 `$ORIGIN/../lib` runpath。保持可执行文件在 `zig-out/bin`，官方
-`.so` 在 `zig-out/lib` 即可。
+没有运行时库需要复制，也不需要配置 runpath。
 
-## 13 其他说明
+## 13 C API
+
+C ABI 与旧的手写 wrapper 保持一致，但完全由 Zig 实现。产物是
+`liblite3_motion_sdk.a`，不涉及 C++ 源码或 wrapper `.so`。`include/` 下恢复了
+旧接口名：`Sender_create`、`Sender_sendCmd`、`Receiver_startWork`、
+`Receiver_getState`、`DRTimer_*`、`Command_*`、`UDPSocket_*`、`UDPServer_*`，
+以及 `preStandUp`、`standUp`、`getInitData`、`cubicSpline`、`swingToAngle`。
+
+```c
+#include "lite3_motion_sdk.h"
+
+int main(void) {
+    SenderHandle sender = Sender_create();
+    if (!sender) return 1;
+
+    RobotCmd command;
+    memset(&command, 0, sizeof command);
+    Sender_robotStateInit(sender);
+    Sender_sendCmd(sender, &command);
+    Sender_destroy(sender);
+    return 0;
+}
+```
+
+编译：
+
+```bash
+cc -std=c11 -I zig-out/include -I zig-out/include/wrapped \
+   main.c zig-out/lib/liblite3_motion_sdk.a -lpthread -Wl,-z,noexecstack -o main
+```
+
+C 库会链接 libc 和 pthread，因为 `Receiver` 和 `UDPSocket` 使用线程。Zig demo
+不使用，仍然是静态、无 libc 的二进制。
+
+C ABI 说明：
+
+- 句柄是不透明的 `void*`/结构体指针，由对应的 `*_destroy` 释放。
+- `Receiver_create` 会启动接收线程，与旧厂商 wrapper 一致；`Receiver_startWork`
+  是幂等的。
+- `Receiver_getState` 返回内部状态的指针，每次收到 `0x0906` 都会实时更新，
+  因此像原版 `main.c` 一样在循环前调用一次并持续解引用即可。通过该指针读取
+  可能混合两帧数据；需要一致快照时用 `Receiver_copyState(handle, &out)`。
+- `Receiver_registerCallback` 和 `UDPSocket` 回调设置函数与接收线程同步：回调在
+  接收线程上执行，设置函数返回后旧回调已不在执行。
+- `Sender_setJointLimitClip(handle, enabled)` 开启（默认）或关闭
+  `Sender_sendCmd` 的关节限位 clip。
+- `UDPSocket_Create(fd, ...)` 传入 `fd >= 0` 时只借用该 socket，
+  `UDPSocket_Destroy` 不会关闭它；传 `fd < 0` 时创建的 socket 会被关闭。
+  `use_connect` 仅为兼容保留，不起作用。
+- `Command_CreateWithParameters` 只保存调用者的指针，不拷贝，与旧 wrapper 一致；
+  缓冲区需要在 `Command_Destroy` 之前保持有效。
+- `DRTimer_interrupt` 阻塞到下一个 tick 并返回 `false`（定时器未初始化时返回
+  `true`），与厂商定时器的循环模式一致。
+- `kDegree2Radian` 在 `motionexample.h` 中是 `static const`，且头文件带有
+  include guard，多个 C 文件包含不会产生重复定义。
+- C API 支持数字 IPv4 或主机名（`getaddrinfo`）；纯 Zig 的 `Sender.init` 只接受
+  数字 IPv4 字符串。
+- Zig 目标文件没有 `.note.GNU-stack` 段。用非 Zig 编译器链接时加上
+  `-Wl,-z,noexecstack`，把栈标记为非可执行并消除链接器警告。
+
+## 14 其他说明
 
 1. Lite3 运动主机是 ARM/aarch64。给机器人构建时使用
    `-Dtarget=aarch64-linux-gnu`。
 2. Wi-Fi 延迟和丢包会影响高频控制，控制实验优先使用网口。
-3. `src/vendor.zig` 依赖当前厂商 ABI（符号名、对象大小和偏移）。DeepRobotics
-   发布新 SDK 时可能需要更新这些常量。
-4. 与 `pure-zig` 分支不同，本版本仍然需要官方 `.so` 及其 glibc/libstdc++
-   运行时。
-5. 官方 `main.cpp` 里的 `Sender::SendCmd` 默认是注释掉的。本 demo 在收到第一个
-   状态包后启用它，因此起立流程会真正执行。若要匹配官方 demo 的“只计算、不发
-   送”默认行为，请注释掉 `src/main.zig` 中的 `sendCmd` 调用。
+3. 本仓库的协议是从厂商二进制逆向出来的，云深处不提供支持；固件升级可能改变
+   协议。
+4. 官方 `main.cpp` 里的 `Sender::SendCmd` 默认是注释掉的。本 demo 在收到第一个
+   `0x0906` 状态包后会真正下发命令；如需“只计算、不发送”的干跑模式，请注释掉
+   `src/main.zig` 中的 `sender.sendCmd(...)`。

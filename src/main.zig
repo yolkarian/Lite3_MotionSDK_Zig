@@ -1,4 +1,4 @@
-//! Lite3 stand-up demo using the official DeepRobotics shared library.
+//! Lite3 stand-up demo.
 //!
 //! Run it with the robot suspended on a test stand: the first stage moves all
 //! twelve joints. Keep people clear and be ready to stop `jy_exe`.
@@ -6,30 +6,37 @@
 const std = @import("std");
 const sdk = @import("lite3_motion_sdk");
 
-pub fn main() !void {
-    // Constructing the receiver starts the vendor thread and binds 43897.
-    var receiver: sdk.Receiver = undefined;
-    receiver.init();
+// Vendor compat: like `is_message_updated_` in the official `main.cpp`, set on
+// the first 0x0906 packet and never cleared, so it does not detect stale data.
+var is_message_updated = std.atomic.Value(bool).init(false);
 
-    var sender: sdk.Sender = undefined;
-    try sender.init(sdk.default_ip, sdk.default_port);
+fn onMessageUpdate(code: u32, user_data: ?*anyopaque) void {
+    if (code != sdk.cmd_state_update) return;
+    if (user_data) |pointer| {
+        const updated: *std.atomic.Value(bool) = @ptrCast(@alignCast(pointer));
+        updated.store(true, .release);
+    }
+}
+
+pub fn main() !void {
+    var sender = try sdk.Sender.initDefault();
     defer sender.deinit();
 
+    var receiver = try sdk.Receiver.init();
+    defer receiver.deinit();
+    receiver.registerCallback(onMessageUpdate, &is_message_updated);
+    try receiver.start();
+
     var timer = try sdk.Timer.init(1);
+
     var robot_joint_cmd = std.mem.zeroes(sdk.RobotCmd);
 
-    // Zero all joints and take control. This blocks for about seven seconds,
-    // which also gives the receive thread time to come up.
+    // Zero all joints and take control. This blocks for about seven seconds.
     sender.robotStateInit();
 
     const start_time = timer.currentTime();
-    var state = receiver.snapshot();
+    var state = receiver.getState();
     sdk.getInitData(state.joint_data, 0.0);
-
-    // The vendor callback only latches the first 0x0906 state packet. The
-    // demo only needs the same latch, so watch the IMU timestamp instead of
-    // constructing a libstdc++ std::function for RegisterCallBack.
-    var state_seen = state.tick != 0 or state.imu.timestamp != 0;
 
     var time_tick: i32 = 0;
     while (true) {
@@ -37,8 +44,8 @@ pub fn main() !void {
         const now_time = timer.intervalTime(start_time);
         time_tick += 1;
 
-        state = receiver.snapshot();
-        if (state.tick != 0 or state.imu.timestamp != 0) state_seen = true;
+        // Re-read the newest state every tick: the receive thread owns it.
+        state = receiver.getState();
 
         if (time_tick < 1000) {
             sdk.preStandUp(&robot_joint_cmd, now_time, &state);
@@ -55,6 +62,6 @@ pub fn main() !void {
         }
 
         // Only send after the robot has reported state at least once.
-        if (state_seen) sender.sendCmd(&robot_joint_cmd);
+        if (is_message_updated.load(.acquire)) sender.sendCmd(&robot_joint_cmd);
     }
 }

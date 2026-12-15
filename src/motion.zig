@@ -1,13 +1,16 @@
 //! Pure Zig port of the original `src/motionexample.cpp` demo helpers.
 //! Eigen was only used as a three-element vector, so plain arrays replace it.
 
-const types = @import("types.zig");
+const protocol = @import("protocol.zig");
 
+/// Vendor compat: the vendor demo's truncated pi, kept so poses match its numbers.
 pub const k_degree2_radian: f64 = 3.1415926 / 180.0;
 
 const Vec3 = [3]f64;
 pub const control_cycle: f64 = 0.001;
 
+// Vendor compat: module-level state as in `motionexample.cpp`; not thread-safe,
+// one motion sequence at a time.
 var goal_angle_fl: Vec3 = .{ 0, 0, 0 };
 var goal_angle_fr: Vec3 = .{ 0, 0, 0 };
 var goal_angle_hl: Vec3 = .{ 0, 0, 0 };
@@ -20,16 +23,18 @@ var init_angle_hr: Vec3 = .{ 0, 0, 0 };
 
 var init_time: f64 = 0;
 
-fn swingToAngle(
+pub fn swingToAngle(
     initial_angle: Vec3,
     final_angle: Vec3,
     total_time: f64,
     run_time: f64,
+    cycle_time: f64,
     leg: usize,
-    cmd: *types.RobotCmd,
+    cmd: *protocol.RobotCmd,
 ) void {
     var goal_angle: Vec3 = undefined;
     var goal_angle_next: Vec3 = undefined;
+    // Vendor compat: `goal_angle_next2` is computed but unused, as in `SwingToAngle`.
     var goal_angle_next2: Vec3 = undefined;
 
     for (0..3) |joint| {
@@ -39,7 +44,7 @@ fn swingToAngle(
             final_angle[joint],
             0,
             run_time,
-            control_cycle,
+            cycle_time,
             total_time,
             &goal_angle[joint],
             &goal_angle_next[joint],
@@ -53,28 +58,29 @@ fn swingToAngle(
         cmd.joint_cmd[first + joint].kd = 0.7;
         cmd.joint_cmd[first + joint].position = @floatCast(goal_angle[joint]);
         cmd.joint_cmd[first + joint].velocity = @floatCast(
-            (goal_angle_next[joint] - goal_angle[joint]) / control_cycle,
+            (goal_angle_next[joint] - goal_angle[joint]) / cycle_time,
         );
     }
+    // Vendor compat: every call zeroes the torque of all 12 joints, not just this leg.
     for (0..12) |joint| {
         cmd.joint_cmd[joint].torque = 0;
     }
 }
 
-fn swingAllLegs(cmd: *types.RobotCmd, run_time: f64, total_time: f64) void {
-    swingToAngle(init_angle_fl, goal_angle_fl, total_time, run_time, 0, cmd);
-    swingToAngle(init_angle_fr, goal_angle_fr, total_time, run_time, 1, cmd);
-    swingToAngle(init_angle_hl, goal_angle_hl, total_time, run_time, 2, cmd);
-    swingToAngle(init_angle_hr, goal_angle_hr, total_time, run_time, 3, cmd);
+fn swingAllLegs(cmd: *protocol.RobotCmd, run_time: f64, total_time: f64) void {
+    swingToAngle(init_angle_fl, goal_angle_fl, total_time, run_time, control_cycle, 0, cmd);
+    swingToAngle(init_angle_fr, goal_angle_fr, total_time, run_time, control_cycle, 1, cmd);
+    swingToAngle(init_angle_hl, goal_angle_hl, total_time, run_time, control_cycle, 2, cmd);
+    swingToAngle(init_angle_hr, goal_angle_hr, total_time, run_time, control_cycle, 3, cmd);
 }
 
 /// Spend one second putting the legs away and preparing to stand up.
 pub fn preStandUp(
-    cmd: *types.RobotCmd,
+    cmd: *protocol.RobotCmd,
     time: f64,
-    data_state: *const types.RobotData,
+    data_state: *const protocol.RobotData,
 ) void {
-    _ = data_state;
+    _ = data_state; // Vendor compat: parameter kept from the vendor signature, unused.
 
     const standup_time: f64 = 1.0;
     const angle = 0.0 * k_degree2_radian;
@@ -93,11 +99,11 @@ pub fn preStandUp(
 
 /// Spend 1.5 s standing, then hold the final pose.
 pub fn standUp(
-    cmd: *types.RobotCmd,
+    cmd: *protocol.RobotCmd,
     time: f64,
-    data_state: *const types.RobotData,
+    data_state: *const protocol.RobotData,
 ) void {
-    _ = data_state;
+    _ = data_state; // Vendor compat: parameter kept from the vendor signature, unused.
 
     const standup_time: f64 = 1.5;
     const angle = 0.0 * k_degree2_radian;
@@ -130,7 +136,7 @@ pub fn standUp(
 }
 
 /// Record the current joint angles and timestamp before a motion stage.
-pub fn getInitData(data: types.LegData, time: f64) void {
+pub fn getInitData(data: protocol.LegData, time: f64) void {
     init_time = time;
     init_angle_fl[0] = data.joint_data[0].position;
     init_angle_fl[1] = data.joint_data[1].position;
